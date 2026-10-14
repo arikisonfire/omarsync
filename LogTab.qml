@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls as QQC
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 import "Options.js" as Options
@@ -73,7 +74,7 @@ Item {
             if (panel.runEnd) parts.push(panel.duration(panel.runEnd - panel.current.start))
             return parts.join(" · ")
           }
-          color: panel.lastStatus === "failed" ? Color.urgent : panel.lastStatus === "ok" ? panel.fg : panel.dim
+          color: panel.lastStatus === "failed" ? Commons.Color.urgent : panel.lastStatus === "ok" ? panel.fg : panel.dim
           font.bold: panel.lastStatus === "ok"
           font.family: panel.ff
           font.pixelSize: Style.font.caption
@@ -86,7 +87,7 @@ Item {
         text: panel.running ? "Stop" : "Back to job"
         iconText: panel.running ? panel.icons.stop : ""
         bordered: true
-        foreground: panel.running ? Color.urgent : panel.fg
+        foreground: panel.running ? Commons.Color.urgent : panel.fg
         fontFamily: panel.ff
         onClicked: panel.running ? panel.stopRun() : (panel.tab = "job")
       }
@@ -100,13 +101,13 @@ Item {
       Rectangle {
         anchors.fill: parent
         radius: height / 2
-        color: Style.selectedFillFor(panel.fg, Color.accent)
+        color: Style.selectedFillFor(panel.fg, Commons.Color.accent)
       }
       Rectangle {
         height: parent.height
         radius: height / 2
         width: parent.width * (panel.running ? panel.shownPercent / 100 : (panel.lastStatus === "ok" ? 1 : panel.shownPercent / 100))
-        color: panel.lastStatus === "failed" ? Color.urgent : panel.fg
+        color: panel.lastStatus === "failed" ? Commons.Color.urgent : panel.fg
         Behavior on width { NumberAnimation { duration: 200 } }
       }
     }
@@ -194,8 +195,8 @@ Item {
         elide: logPage.kindFilter === "messages" ? Text.ElideNone : Text.ElideMiddle
         text: logPage.kindFilter === "messages" ? model.text
           : (model.kind === "new" ? "+ " : model.kind === "delete" ? "− " : model.kind === "update" ? "~ " : "  ") + model.path
-        color: logPage.kindFilter === "messages" ? (model.error ? Color.urgent : panel.fg)
-          : model.kind === "delete" ? Color.urgent : model.kind === "attr" ? panel.dim : panel.fg
+        color: logPage.kindFilter === "messages" ? (model.error ? Commons.Color.urgent : panel.fg)
+          : model.kind === "delete" ? Commons.Color.urgent : model.kind === "attr" ? panel.dim : panel.fg
         font.family: "monospace"
         font.pixelSize: Style.font.caption
       }

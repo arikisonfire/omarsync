@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Easy.js" as Easy
 
@@ -11,7 +12,7 @@ Column {
   property var answers: ({ goal: "", skip: {}, extras: [] })
   property string summary: ""
   property bool remote: false
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
 
   signal goalPicked(string id)
@@ -85,9 +86,9 @@ Column {
           width: (goals.width - goals.columnSpacing) / 2
           height: cardColumn.implicitHeight + Style.spacing.lg * 2
           radius: Style.cornerRadius
-          color: selected ? Style.selectedFillFor(root.foreground, Color.accent)
-            : cardMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent"
-          borderSpec: Border.controlSpec(selected ? "focus" : cardMouse.containsMouse ? "hover-cursor" : "normal", root.foreground, Color.accent)
+          color: selected ? Style.selectedFillFor(root.foreground, Commons.Color.accent)
+            : cardMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
+          borderSpec: Border.controlSpec(selected ? "focus" : cardMouse.containsMouse ? "hover-cursor" : "normal", root.foreground, Commons.Color.accent)
           Column {
             id: cardColumn
             x: Style.spacing.lg
@@ -104,7 +105,7 @@ Column {
             }
             Caption {
               text: card.modelData.hint
-              color: card.modelData.danger && card.selected ? Color.urgent : root.dim
+              color: card.modelData.danger && card.selected ? Commons.Color.urgent : root.dim
             }
           }
           MouseArea {
@@ -120,7 +121,7 @@ Column {
     Caption {
       visible: root.answers.goal === "custom"
       text: "Right now none of these: the job uses its own combination of settings from Expert mode. Pick one to replace it."
-      color: Color.accent
+      color: Commons.Color.accent
     }
   }
 
@@ -257,7 +258,7 @@ Column {
         anchors.rightMargin: Style.spacing.lg
         anchors.verticalCenter: parent.verticalCenter
         text: "Also kept from Expert mode: " + root.answers.extras.join(", ")
-        color: Color.accent
+        color: Commons.Color.accent
       }
       Button {
         id: expertButton

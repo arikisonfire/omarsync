@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Options.js" as Options
 
@@ -14,7 +15,7 @@ Item {
   property bool effective: false      // bool: switch state incl. archive implication
   property bool implied: false        // bool: on only because of --archive
   property bool modified: false
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
 
   signal edited(var value)
@@ -39,7 +40,7 @@ Item {
     x: -Style.space(9)
     y: Style.spacing.xs
     radius: width / 2
-    color: Color.accent
+    color: Commons.Color.accent
   }
 
   Column {
@@ -149,7 +150,7 @@ Item {
         value: parent.index
         fillColor: root.foreground
         knobColor: root.foreground
-        trackColor: Style.selectedFillFor(root.foreground, Color.accent)
+        trackColor: Style.selectedFillFor(root.foreground, Commons.Color.accent)
         onMoved: function(v) { root.edited(parent.steps[Math.round(v)]) }
         onReleased: function(v) { root.edited(parent.steps[Math.round(v)]) }
       }
@@ -224,14 +225,14 @@ Item {
       wrapMode: TextEdit.NoWrap
       color: root.foreground
       placeholderTextColor: Qt.darker(root.foreground, 1.6)
-      selectionColor: Style.selectionFillFor(root.foreground, Color.accent)
+      selectionColor: Style.selectionFillFor(root.foreground, Commons.Color.accent)
       font.family: "monospace"
       font.pixelSize: Style.font.body
       padding: Style.spacing.controlPaddingX
       onTextChanged: if (activeFocus) root.edited(text)
       background: BorderSurface {
-        color: Style.controlFill(area.activeFocus, area.hovered, root.foreground, Color.accent)
-        borderSpec: Border.controlSpec(area.activeFocus ? "focus" : (area.hovered ? "hover-cursor" : "normal"), root.foreground, Color.accent)
+        color: Style.controlFill(area.activeFocus, area.hovered, root.foreground, Commons.Color.accent)
+        borderSpec: Border.controlSpec(area.activeFocus ? "focus" : (area.hovered ? "hover-cursor" : "normal"), root.foreground, Commons.Color.accent)
         radius: Style.cornerRadius
       }
     }

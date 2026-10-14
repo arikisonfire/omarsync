@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Source or destination: text field, browse buttons, a quick-pick menu
@@ -13,7 +14,7 @@ Column {
   property string path: ""
   property var info: ({ kind: "none", title: "", detail: "", connected: true })
   property var choices: []           // [{ icon, label, detail }]
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   property var icons: ({})
 
@@ -84,8 +85,8 @@ Column {
         padding: Style.spacing.xs
         focus: true
         background: BorderSurface {
-          color: Color.popups.background
-          borderSpec: Border.localOrSurfaceSpec("popups", "border", Color.popups.border, Color.popups.border, Style.normalBorderWidth)
+          color: Commons.Color.popups.background
+          borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Style.normalBorderWidth)
           radius: Style.cornerRadius
         }
         contentItem: ListView {
@@ -98,7 +99,7 @@ Column {
             required property int index
             width: list.width
             height: Math.max(Style.spacing.popupRowHeight, rowText.implicitHeight + Style.spacing.md)
-            color: rowMouse.containsMouse ? Style.hoverFillFor(root.foreground, Color.accent) : "transparent"
+            color: rowMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
             radius: Style.cornerRadius
 
             Text {
@@ -161,7 +162,7 @@ Column {
       textFormat: Text.PlainText
       text: root.info.kind === "drive" ? root.icons.drive
         : root.info.kind === "ssh" || root.info.kind === "daemon" ? root.icons.server : root.icons.laptop
-      color: root.info.connected ? root.foreground : Color.urgent
+      color: root.info.connected ? root.foreground : Commons.Color.urgent
       font.family: root.fontFamily
       font.pixelSize: Style.font.body
     }
@@ -171,7 +172,7 @@ Column {
       elide: Text.ElideMiddle
       text: root.info.title + (root.info.kind === "local" ? "" : " · " + root.info.detail)
         + (root.info.connected ? "" : " · not connected")
-      color: root.info.connected ? root.dim : Color.urgent
+      color: root.info.connected ? root.dim : Commons.Color.urgent
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
       font.bold: !root.info.connected

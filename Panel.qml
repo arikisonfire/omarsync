@@ -3,6 +3,7 @@ import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Options.js" as Options
 import "Locations.js" as Locations
@@ -31,7 +32,7 @@ Panel {
   readonly property string defaultRsh: String(root.setting("defaultRsh", "ssh") || "ssh")
   readonly property int historyLimit: Math.max(10, Math.min(1000, Number(root.setting("historyLimit", 200)) || 200))
 
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string ff: bar ? bar.fontFamily : Style.font.family
   readonly property color dim: Qt.darker(fg, 1.45)
 
@@ -1354,7 +1355,7 @@ Panel {
   }
 
   function statusColor(status) {
-    return status === "ok" ? root.fg : status === "partial" ? Color.accent : status === "failed" ? Color.urgent : root.dim
+    return status === "ok" ? root.fg : status === "partial" ? Commons.Color.accent : status === "failed" ? Commons.Color.urgent : root.dim
   }
 
   property string confirmRerun: ""
@@ -1508,7 +1509,7 @@ Panel {
             width: Style.font.display * 1.4
             height: width
             color: root.fg
-            urgent: Color.urgent
+            urgent: Commons.Color.urgent
             fontFamily: root.ff
             running: root.busy && root.prompt === null
             progress: root.ringProgress
@@ -1543,7 +1544,7 @@ Panel {
                 : root.authState === "checking" && root.busy ? "LOGGING IN"
                 : auxSession.active ? "CONNECTING"
                 : root.lastStatus ? "LAST RUN: " + root.lastStatus.toUpperCase() : "READY"
-              color: root.prompt || root.lastStatus === "failed" ? Color.urgent : root.dim
+              color: root.prompt || root.lastStatus === "failed" ? Commons.Color.urgent : root.dim
               font.family: root.ff
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -1607,7 +1608,7 @@ Panel {
             : root.authState === "ok" ? root.icons.check + "  Logged in to " + root.authWho
             : root.authKey ? root.icons.alert + "  That passphrase does not unlock the key " + root.fileName(root.authKey)
             : root.icons.alert + "  Login to " + root.authWho + " failed: the password was not accepted"
-          color: root.authState === "rejected" ? Color.urgent : root.authState === "ok" ? root.fg : root.dim
+          color: root.authState === "rejected" ? Commons.Color.urgent : root.authState === "ok" ? root.fg : root.dim
           font.family: root.ff
           font.pixelSize: Style.font.caption
         }
@@ -1618,7 +1619,7 @@ Panel {
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
           text: root.flashText
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: root.ff
           font.pixelSize: Style.font.caption
         }
@@ -1696,7 +1697,7 @@ Panel {
             : root.confirmDestructive ? root.icons.alert + "  This run deletes files. Click again to confirm."
             : root.running ? (root.current && root.current.dry ? "Dry run · " : "Syncing · ") + root.runDetail("short")
             : "Tip: a dry run shows what would change"
-          color: root.blockers.length || root.confirmDestructive ? Color.urgent : root.dim
+          color: root.blockers.length || root.confirmDestructive ? Commons.Color.urgent : root.dim
           font.family: root.ff
           font.pixelSize: Style.font.caption
         }
@@ -1724,7 +1725,7 @@ Panel {
             active: true
             enabled: root.running || (!root.busy && root.blockers.length === 0)
             opacity: enabled ? 1 : 0.45
-            foreground: root.confirmDestructive ? Color.urgent : root.fg
+            foreground: root.confirmDestructive ? Commons.Color.urgent : root.fg
             fontFamily: root.ff
             onClicked: root.running ? (root.tab = "log") : root.startRun(false)
           }

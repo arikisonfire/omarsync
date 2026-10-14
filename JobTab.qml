@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 import "Options.js" as Options
@@ -108,8 +109,8 @@ Flickable {
       width: parent.width
       height: visible ? sshColumn.implicitHeight + Style.spacing.xl * 2 : 0
       radius: Style.cornerRadius
-      color: Style.normalFillFor(panel.fg, Color.accent, Color.urgent)
-      borderSpec: Border.controlSpec("normal", panel.fg, Color.accent)
+      color: Style.normalFillFor(panel.fg, Commons.Color.accent, Commons.Color.urgent)
+      borderSpec: Border.controlSpec("normal", panel.fg, Commons.Color.accent)
 
       Column {
         id: sshColumn
@@ -138,7 +139,7 @@ Flickable {
             Button {
               visible: panel.auxRunning
               text: "Cancel"
-              foreground: Color.urgent
+              foreground: Commons.Color.urgent
               fontFamily: panel.ff
               fontSize: Style.font.caption
               bordered: true
@@ -175,7 +176,7 @@ Flickable {
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
           text: panel.auxResult
-          color: panel.auxRunning ? panel.dim : panel.auxOk ? panel.fg : Color.urgent
+          color: panel.auxRunning ? panel.dim : panel.auxOk ? panel.fg : Commons.Color.urgent
           font.family: panel.ff
           font.pixelSize: Style.font.caption
         }
@@ -186,7 +187,7 @@ Flickable {
           text: panel.hostKeyChanged
             ? "⚠ The server's identity changed. This can mean someone is intercepting the connection: ssh refused or restricted the login. Only after the server's administrator confirms the new key, remove the old entry (ssh-keygen -R host) and connect again."
             : "Passwords, key passphrases and new host keys are asked for right here. Nothing is stored unless you tick Remember."
-          color: panel.hostKeyChanged ? Color.urgent : panel.dim
+          color: panel.hostKeyChanged ? Commons.Color.urgent : panel.dim
           font.family: panel.ff
           font.pixelSize: Style.font.caption
         }
@@ -390,7 +391,7 @@ Flickable {
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
           text: panel.icons.alert + "  " + modelData
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: panel.ff
           font.pixelSize: Style.font.caption
         }
@@ -403,7 +404,7 @@ Flickable {
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
           text: "•  " + modelData
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: panel.ff
           font.pixelSize: Style.font.caption
         }
@@ -449,7 +450,7 @@ Flickable {
             tooltipText: panel.armedProfile === modelData.name ? "Right click again to delete" : "Load · right click to delete"
             bordered: true
             active: panel.profileName === modelData.name
-            background: panel.armedProfile === modelData.name ? Util.alpha(Color.urgent, 0.25) : "transparent"
+            background: panel.armedProfile === modelData.name ? Util.alpha(Commons.Color.urgent, 0.25) : "transparent"
             foreground: panel.fg
             fontFamily: panel.ff
             fontSize: Style.font.caption

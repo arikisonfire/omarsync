@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 import "Options.js" as Options
@@ -102,7 +103,7 @@ Item {
             width: parent.width
             height: groupHeader.implicitHeight + Style.spacing.md * 2
             radius: Style.cornerRadius
-            color: groupMouse.containsMouse ? Style.hoverFillFor(panel.fg, Color.accent) : Style.normalFillFor(panel.fg, Color.accent, Color.urgent)
+            color: groupMouse.containsMouse ? Style.hoverFillFor(panel.fg, Commons.Color.accent) : Style.normalFillFor(panel.fg, Commons.Color.accent, Commons.Color.urgent)
             Row {
               id: groupHeader
               x: Style.spacing.lg
@@ -126,7 +127,7 @@ Item {
               Text {
                 textFormat: Text.PlainText
                 text: groupColumn.defs.length + " options" + (groupColumn.changed ? " · " + groupColumn.changed + " changed" : "")
-                color: groupColumn.changed ? Color.accent : panel.dim
+                color: groupColumn.changed ? Commons.Color.accent : panel.dim
                 font.family: panel.ff
                 font.pixelSize: Style.font.caption
                 anchors.verticalCenter: parent.verticalCenter

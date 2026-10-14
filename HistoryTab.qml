@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as QQC
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 import "Locations.js" as Locations
@@ -39,7 +40,7 @@ Flickable {
         visible: panel.history.length > 0
         text: armed ? "Click again to clear" : "Clear history"
         bordered: true
-        foreground: armed ? Color.urgent : panel.fg
+        foreground: armed ? Commons.Color.urgent : panel.fg
         fontFamily: panel.ff
         fontSize: Style.font.caption
         onClicked: {
@@ -71,8 +72,8 @@ Flickable {
         width: historyColumn.width
         height: rowColumn.implicitHeight + Style.spacing.lg * 2
         radius: Style.cornerRadius
-        color: rowHover.hovered ? Style.hoverFillFor(panel.fg, Color.accent) : Style.normalFillFor(panel.fg, Color.accent, Color.urgent)
-        borderSpec: Border.controlSpec("normal", panel.fg, Color.accent)
+        color: rowHover.hovered ? Style.hoverFillFor(panel.fg, Commons.Color.accent) : Style.normalFillFor(panel.fg, Commons.Color.accent, Commons.Color.urgent)
+        borderSpec: Border.controlSpec("normal", panel.fg, Commons.Color.accent)
 
         readonly property var srcState: Locations.describe(modelData.job.src, modelData.job.srcAnchor, panel.mounts, panel.home)
         readonly property var dstState: Locations.describe(modelData.job.dst, modelData.job.dstAnchor, panel.mounts, panel.home)
@@ -122,7 +123,7 @@ Flickable {
             width: parent.width
             wrapMode: Text.WordWrap
             text: panel.icons.drive + "  " + [historyRow.srcState, historyRow.dstState].filter(function(s) { return !s.connected }).map(function(s) { return s.title }).join(", ") + " not connected"
-            color: Color.urgent
+            color: Commons.Color.urgent
             font.family: panel.ff
             font.pixelSize: Style.font.caption
           }

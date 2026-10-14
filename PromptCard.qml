@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The card that asks what ssh wants to know: a host key to confirm, a password,
@@ -12,8 +13,8 @@ BorderSurface {
   required property var panel
   height: visible ? promptColumn.implicitHeight + Style.spacing.huge * 2 : 0
   radius: Style.cornerRadius
-  color: Style.selectedFillFor(panel.fg, Color.accent)
-  borderSpec: Border.controlSpec("focus", panel.fg, Color.accent)
+  color: Style.selectedFillFor(panel.fg, Commons.Color.accent)
+  borderSpec: Border.controlSpec("focus", panel.fg, Commons.Color.accent)
 
   readonly property string type: panel.promptType(panel.prompt)
   readonly property string promptId: panel.prompt ? panel.prompt.id : ""
@@ -98,7 +99,7 @@ BorderSurface {
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
       text: panel.promptNote
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: panel.ff
       font.pixelSize: Style.font.caption
     }
