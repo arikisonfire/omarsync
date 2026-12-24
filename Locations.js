@@ -38,11 +38,59 @@ function parseLsblk(text) {
 }
 
 // Every mount point from `findmnt -J -l -o TARGET`, network and FUSE mounts
-// included, which lsblk doesn't list. Throws on output that isn't JSON.
+// included, which lsblk doesn't list. Throws unless this can be the whole list:
+// "/" is always mounted, and every mount has a path.
 function parseFindmnt(text) {
-  var data = JSON.parse(text)
-  return ((data && data.filesystems) || []).map(function(f) { return f && f.target })
-    .filter(function(t) { return typeof t === "string" && t.charAt(0) === "/" })
+  var points = []
+  function walk(list) {
+    list.forEach(function(f) {
+      if (typeof f.target !== "string" || f.target.charAt(0) !== "/") throw new Error("a mount without a path")
+      points.push(f.target)
+      if (f.children) walk(f.children)
+    })
+  }
+  walk(JSON.parse(text).filesystems)
+  if (points.indexOf("/") < 0) throw new Error("not the whole list")
+  return points
+}
+
+// ---- before a run that deletes
+
+// What has to be looked up for that. $1 source, $2 destination, $3 home folder;
+// "/" for a side that is not on this computer. Answers with
+//  - the three paths as the kernel names them. A folder is entered for that,
+//    its links alone are not enough: on a FAT drive "Backup" and "backup" are
+//    one folder, and the list of mounts knows it by only one of these names.
+//  - "filled" or "empty" for the source, "other" if it is not a folder
+//  - everything that is mounted
+// and with an exit code of its own for whatever it can't find out.
+var PREFLIGHT = 'where() { if [ -d "$1" ]; then (cd -P -- "$1" && env pwd -P); else realpath -m -- "$1"; fi; }\n'
+  + 'where "$1" && where "$2" && where "$3" || exit 1\n'
+  + 'if [ -d "$1" ]; then\n'
+  + '  first=$(find -H "$1" -mindepth 1 -maxdepth 1 -printf x -quit) || [ "$first" ] || exit 2\n'
+  + '  [ "$first" ] && echo filled || echo empty\n'
+  + 'else echo other; fi\n'
+  + 'findmnt -J -l -o TARGET || exit 3'
+
+// { src, dst, home, source, points } from its answer, or { error } saying what
+// could not be found out. An answer that is missing, cut off or not understood
+// must never pass for "nothing is mounted" or "the source is not empty".
+function parsePreflight(code, text, stderr) {
+  function failed(what, need) {
+    var why = String(stderr || "").trim().split("\n").pop().slice(0, 200)
+    return { error: what + (why ? " (" + why + ")" : "") + (need ? ". " + need : "") }
+  }
+  if (code === 1) return failed("Could not resolve the local paths")
+  if (code === 2) return failed("Could not look into the source folder")
+  var lines = String(text || "").split("\n")
+  if (code === 0 && (lines.slice(0, 3).some(function(p) { return p.charAt(0) !== "/" }) || !/^(filled|empty|other)$/.test(lines[3])))
+    return failed("Paths containing line breaks are not supported")
+  try {
+    if (code !== 0) throw new Error("exit code " + code)
+    return { src: lines[0], dst: lines[1], home: lines[2], source: lines[3], points: parseFindmnt(lines.slice(4).join("\n")) }
+  } catch (e) {
+    return failed("Could not list what is mounted", "Without that list, a run that deletes could empty a drive or network share inside the destination")
+  }
 }
 
 function drives(mounts) {

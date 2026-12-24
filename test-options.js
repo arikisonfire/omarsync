@@ -135,6 +135,11 @@ test("safety: deleting into /, home, remote home, source inside destination", ()
   assert(!e({ archive: true, delete: true }, { dst: "/var/tmp/try" }).length)
   assert(e({ archive: true, delete: true }, { src: "/data/photos/", dst: "/data" }).some(x => /inside the destination/.test(x)))
   assert(!e({ archive: true }, { src: "/data/photos/", dst: "/data" }).length)
+  // --force clears a folder that is in the way of a file, the source's own too
+  assert(e({ archive: true, force: true }, { src: "/data/photos/", dst: "/data" }).some(x => /inside the destination/.test(x)))
+  assert(!e({ archive: true, force: true }, { src: "/data/photos/", dst: "/backup" }).length)
+  for (const flag of ["--force", "--del", "--delete", "--delete-excluded", "--delete-missing-args"]) assert(O.clearsFolders(["-a", flag]), flag)
+  for (const flag of ["--remove-source-files", "--write-devices", "--forced", "--deleted"]) assert(!O.clearsFolders(["-a", flag]), flag)
   assert(O.buildArgs(job({}, { src: "/a/", dst: "/a/b" })).warnings.some(x => /inside the source/.test(x)))
   assert(e({}, { src: "-oProxyCommand=x:y" }).some(x => /start with/.test(x)))
   assert(e({ deleteMode: "bogus" }).some(x => /unknown value/.test(x)))
@@ -320,10 +325,88 @@ test("passwords are kept out of the history and warned about", () => {
   assert(!O.buildArgs(O.redactJob(job({ archive: true }))).errors.length)
 })
 
+const findmnt = (...targets) => JSON.stringify({ filesystems: targets.map(target => ({ target })) }, null, 3)
+
 test("mount points from findmnt", () => {
-  const text = JSON.stringify({ filesystems: [{ target: "/" }, { target: "/home/me/nas" }, { target: "/mnt/a b" }, {}] }, null, 3)
-  assert.deepStrictEqual(Array.from(L.parseFindmnt(text)), ["/", "/home/me/nas", "/mnt/a b"])
-  assert.throws(() => L.parseFindmnt("{ not json"))
+  assert.deepStrictEqual(Array.from(L.parseFindmnt(findmnt("/", "/home/me/nas", "/mnt/a b"))), ["/", "/home/me/nas", "/mnt/a b"])
+  assert.deepStrictEqual(Array.from(L.parseFindmnt('{"filesystems": [{"target": "/", "children": [{"target": "/boot"}]}]}')), ["/", "/boot"])
+  // what can't be the whole list is none
+  for (const text of ["", "{ not json", "null", "[]", "{}", '{"filesystems": null}', '{"filesystems": [null]}', findmnt(),
+                      findmnt("/home"), findmnt("/", null), findmnt("/", undefined), findmnt("/", "home"), findmnt("/", 7)])
+    assert.throws(() => L.parseFindmnt(text), undefined, "accepted: " + text)
+})
+
+test("before a run that deletes: no answer is never a good answer", () => {
+  const read = (code, text, stderr) => JSON.parse(JSON.stringify(L.parsePreflight(code, text, stderr)))
+  const paths = "/data/src\n/data/dst\n/home/me\nfilled\n", answer = paths + findmnt("/", "/data/dst/nas")
+  const found = { src: "/data/src", dst: "/data/dst", home: "/home/me", source: "filled", points: ["/", "/data/dst/nas"] }
+  assert.deepStrictEqual(read(0, answer + "\n"), found)
+  assert.deepStrictEqual(read(0, answer + "\n", "find: '/data/src/nas': Transport endpoint is not connected\n"), found)
+  // cut off anywhere, and any other end than a good one, even with a whole list
+  for (let i = 0; i < answer.length; i++) assert.deepStrictEqual(Object.keys(read(0, answer.slice(0, i))), ["error"], "cut off after " + i)
+  for (const code of [1, 2, 3, 4, 9, 15, 126, 127, 255, -1, undefined, null])
+    for (const text of [answer, paths, "", undefined]) assert.deepStrictEqual(Object.keys(read(code, text)), ["error"], "exit code " + code)
+  // it says what was not found out, and why
+  const need = "Without that list, a run that deletes could empty a drive or network share inside the destination"
+  assert.strictEqual(read(3, paths, "findmnt: can't read /proc/self/mountinfo: Permission denied\n").error,
+                     "Could not list what is mounted (findmnt: can't read /proc/self/mountinfo: Permission denied). " + need)
+  assert.strictEqual(read(3, paths).error, "Could not list what is mounted. " + need)
+  assert.strictEqual(read(0, paths).error, "Could not list what is mounted. " + need)
+  assert.strictEqual(read(2, "/a\n/b\n/home/me\n", "find: '/a': Permission denied").error, "Could not look into the source folder (find: '/a': Permission denied)")
+  assert.strictEqual(read(1, "", "sh: 1: cd: can't cd to /a").error, "Could not resolve the local paths (sh: 1: cd: can't cd to /a)")
+  // a line break in a path that a link leads to moves all lines after it
+  for (const text of ["/data/a\nb\n/data/dst\n/home/me\nfilled\n", "/data/a\n/b\n/data/dst\n/home/me\nfilled\n", "/data/src\n/data/dst\n/home/me\n\nfilled\n"])
+    assert.strictEqual(read(0, text + findmnt("/")).error, "Paths containing line breaks are not supported")
+})
+
+test("before a run that deletes: what sh finds out", () => {
+  const { spawnSync } = require("child_process"), top = fs.realpathSync(fs.mkdtempSync(require("os").tmpdir() + "/omarsync-test."))
+  const look = (src, dst, env) => {
+    const p = spawnSync("sh", ["-c", L.PREFLIGHT, "preflight", src, dst, top], { encoding: "utf8", env: Object.assign({}, process.env, env) })
+    return Object.assign({ code: p.status }, L.parsePreflight(p.status, p.stdout, p.stderr))
+  }
+  try {
+    for (const dir of ["full/sub", "empty", "a 'b' \"c\" $(touch oops) *", "-n", "line\nbreak", "bin", "locked"]) fs.mkdirSync(top + "/" + dir, { recursive: true })
+    fs.writeFileSync(top + "/full/file", "")
+    fs.symlinkSync("full", top + "/link")
+    fs.symlinkSync("line\nbreak", top + "/broken")
+    let r = look(top + "/link/", top + "/link/sub/../sub")
+    assert.deepStrictEqual([r.code, r.error, r.src, r.dst, r.home, r.source], [0, undefined, top + "/full", top + "/full/sub", top, "filled"])
+    assert(r.points.indexOf("/") >= 0 && r.points.every(p => p.charAt(0) === "/"))
+    // what isn't there yet, and a side on another computer
+    r = look("/", top + "/link/new/folder")
+    assert.deepStrictEqual([r.src, r.dst, r.source], ["/", top + "/full/new/folder", "filled"])
+    for (const [src, source] of [["/link", "filled"], ["/empty", "empty"], ["/empty/", "empty"], ["/full/file", "other"], ["/none", "other"], ["/-n", "empty"]])
+      assert.strictEqual(look(top + src, top).source, source, src)
+    r = look(top + "/a 'b' \"c\" $(touch oops) *", top + "/-n")
+    assert.deepStrictEqual([r.src, r.dst], [top + "/a 'b' \"c\" $(touch oops) *", top + "/-n"])
+    assert.strictEqual(look(top + "/full", top + "/broken").error, "Paths containing line breaks are not supported")
+    if (process.getuid() !== 0) {
+      fs.chmodSync(top + "/locked", 0o311)
+      r = look(top + "/locked", top)
+      assert(r.code === 2 && /^Could not look into the source folder \(find: .*Permission denied\)$/.test(r.error), r.error)
+      fs.chmodSync(top + "/locked", 0)
+      r = look(top + "/full", top + "/locked")
+      assert(r.code === 1 && /^Could not resolve the local paths \(.*locked.*\)$/.test(r.error), r.error)
+    }
+    // a findmnt that fails, says nothing or stops half way
+    const instead = (tool, script) => {
+      fs.writeFileSync(top + "/bin/" + tool, "#!/bin/sh\n" + script + "\n", { mode: 0o755 })
+      const r = look(top + "/full", top, { PATH: top + "/bin:" + process.env.PATH })
+      fs.unlinkSync(top + "/bin/" + tool)
+      return r
+    }
+    for (const script of ["exit 1", "exit 0", "/usr/bin/findmnt \"$@\"; exit 1", "/usr/bin/findmnt \"$@\" | head -c 60", "kill -9 $$"]) {
+      r = instead("findmnt", script)
+      assert(/^Could not list what is mounted/.test(r.error) && !r.points, script + ": " + JSON.stringify(r))
+    }
+    // the first entry can be a network drive that is gone: find complains, but there is something
+    assert.strictEqual(instead("find", "printf x; echo 'find: not connected' >&2; exit 1").source, "filled")
+    assert.strictEqual(instead("find", "echo 'find: no answer' >&2; exit 1").error, "Could not look into the source folder (find: no answer)")
+  } finally {
+    fs.chmodSync(top + "/locked", 0o755)
+    fs.rmSync(top, { recursive: true, force: true })
+  }
 })
 
 test("lsblk parsing and drive anchors", () => {

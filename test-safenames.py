@@ -32,15 +32,16 @@ spec = importlib.util.spec_from_file_location("safenames", HELPER)
 sn = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sn)
 
-# Runs the helper as if the destination were a drive that ignores case
-CASELESS = """
+# Runs the helper with something in it changed
+CHANGED = """
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("safenames", sys.argv.pop(1))
 sn = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sn)
-sn.ignores_case = lambda path: True
+exec(sys.argv.pop(1))
 sys.exit(sn.main())
 """
+CASELESS = "sn.ignores_case = lambda path: True"    # as if the destination were a drive that ignores case
 
 cases = []
 
@@ -89,10 +90,10 @@ def names(top):
     return {path.rstrip("/") for path in held(top)}
 
 
-def run(root, direction, *args, rsync=RSYNC, caseless=False):
+def run(root, direction, *args, rsync=RSYNC, change=None):
     tmp = os.path.join(root, "tmp")
     os.makedirs(tmp, exist_ok=True)
-    helper = ["-I", "-B", "-c", CASELESS, HELPER] if caseless else ["-I", "-B", HELPER]
+    helper = ["-I", "-B", "-c", CHANGED, HELPER, change] if change else ["-I", "-B", HELPER]
     proc = subprocess.run([sys.executable] + helper + [direction, rsync] + list(args), cwd=root,
                           env=dict(os.environ, TMPDIR=tmp), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     code, out, err = proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
@@ -229,7 +230,7 @@ def a_change_of_case_does_not_delete_the_file(root):
     """rsync would delete "Notes： 1.txt": the source has "notes: 1.txt". On FAT
     that is the file the copy went into."""
     lay(root, {"src/notes: 1.txt": "x", "src/plain.txt": "x", "dst/Notes： 1.txt": "x", "dst/Plain.txt": "x", "dst/Gone： 2.txt": "x"})
-    code, out, err = run(root, "to", "-rt", "--delete", "-i", "--", "src/", "dst/", caseless=True)
+    code, out, err = run(root, "to", "-rt", "--delete", "-i", "--", "src/", "dst/", change=CASELESS)
     same(deletions(out), ["Gone: 2.txt"], "deleted")
     assert {"Notes： 1.txt", "Plain.txt"} <= names(root + "/dst"), names(root + "/dst")
     same(code, 0, "exit code (%s)" % err)
@@ -259,7 +260,7 @@ def moving_two_files_that_differ_in_case(root):
     """The second one would replace the first on the drive, and both would be
     gone from the source."""
     lay(root, {"src/IMG_1.JPG": "first", "src/img_1.jpg": "second", "src/N: 1": "first", "src/n: 1": "second", "dst/": ""})
-    code, out, err = run(root, "to", "-rt", "--remove-source-files", "-i", "--", "src/", "dst/", caseless=True)
+    code, out, err = run(root, "to", "-rt", "--remove-source-files", "-i", "--", "src/", "dst/", change=CASELESS)
     kept = list(held(root + "/src").values()) + list(held(root + "/dst").values())
     same(sorted(kept), ["first", "first", "second", "second"], "what is left of both files")
     same(len(held(root + "/src")), 2, "files that stay in the source")
@@ -733,12 +734,46 @@ def walk_down_refuses_symlinks(root):
         deep = os.path.realpath(root + "/base/real/deep")
         fails((errno.EBUSY,), sn.walk_down, base, "real/deep", {deep})
         os.close(sn.walk_down(base, "real/deep", {root + "/elsewhere"}))
+        # so is any folder while its path can't be told: it may be one
+        blind = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(blind)
+        blind.fd_path = lambda fd: None
+        fails((errno.EBUSY,), blind.walk_down, base, "real/deep", {root + "/elsewhere"})
+        os.close(blind.walk_down(base, "real/deep"))
         assert "/" in sn.mount_table(), "no mount points were read"
         os.close(sn.walk_down(base, "new/one", make=True))
         assert os.path.isdir(root + "/base/new/one")
         same(held(root + "/away"), {"keep.txt": "x"}, "the target of the symlink")
     finally:
         os.close(base)
+
+
+@case
+def nothing_starts_without_the_list_of_mounts(root):
+    files = {"a.txt": "old", "gone？.txt": "x", "gone.txt": "x", "drive/keep.txt": "x"}
+    lay(root + "/src", {"a.txt": "new", "b?.txt": "x"})
+    lay(root + "/dst", files)
+    unreadable = """
+import builtins, io
+def changed(path, *args, **kw):
+    if path != "/proc/self/mountinfo":
+        return builtins.open(path, *args, **kw)
+    %s
+sn.open = changed
+"""
+    for change, problem in (
+            (unreadable % "raise PermissionError(13, 'Permission denied')", "cannot list what is mounted (Permission denied)"),
+            (unreadable % "return io.BytesIO(b'')", "cannot list what is mounted (the list is not complete)"),
+            (unreadable % "return io.BytesIO(b'36 21 0:32 / /mnt rw - tmpfs none rw\\n')", "cannot list what is mounted (the list is not complete)"),
+            (unreadable % "return io.BytesIO(b'21 1 8:1 / / rw - ext4 /dev/sda1 rw\\n36 21 0:3')", "cannot list what is mounted (unknown format)"),
+            ("sn.fd_path = lambda fd: None", "cannot tell whether a drive is mounted inside the destination")):
+        for more in ((), ("-n",)):
+            code, out, err = run(root, "to", "-rt", "--delete", "-i", *more, "--", "src/", "dst/", change=change)
+            same((code, out), (1, ""), "exit code and output")
+            assert problem in err, err
+            same(held(root + "/dst"), dict(files, **{"drive/": ""}), "the destination")
+    code, out, err = run(root, "to", "-rt", "--delete", "-i", "--", "src/", "dst/")
+    same((code, err, names(root + "/dst")), (0, "", {"a.txt", "b？.txt"}), "the same job with the list")
 
 
 @case

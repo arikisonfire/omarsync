@@ -282,22 +282,25 @@ Panel {
   readonly property var blockers: {
     var list = built.errors.slice()
     if (rsyncProblem) list.unshift(rsyncProblem)
-    // A drive carrying the saved UUID but not its serial, size and file system
-    // is a different drive: the job must not run on it without being re-picked.
-    if (!srcInfo.connected) list.push(srcInfo.mismatch
-      ? "The connected drive is not the source drive “" + job.srcAnchor.label + "” this job was saved for: choose the source again"
-      : "Source drive “" + job.srcAnchor.label + "” is not connected")
-    if (!dstInfo.connected) list.push(dstInfo.mismatch
-      ? "The connected drive is not the destination drive “" + job.dstAnchor.label + "” this job was saved for: choose the destination again"
-      : "Destination drive “" + job.dstAnchor.label + "” is not connected")
-    if (!mountsLoaded && (mediaPath(src) || mediaPath(dst))) list.push("Checking drives …")
-    else {
+    if (!mountsLoaded) {
+      // Where the drives are, and which side needs safe file names, is not known
+      if (job.srcAnchor || job.dstAnchor || mediaPath(src) || mediaPath(dst) || Options.isOn(job.opts, "safeNames"))
+        list.push(mountsUnknown ? "Could not find out which drives are connected (lsblk failed)" : "Checking drives …")
+    } else {
+      // A drive carrying the saved UUID but not its serial, size and file system
+      // is a different drive: the job must not run on it without being re-picked.
+      if (!srcInfo.connected) list.push(srcInfo.mismatch
+        ? "The connected drive is not the source drive “" + job.srcAnchor.label + "” this job was saved for: choose the source again"
+        : "Source drive “" + job.srcAnchor.label + "” is not connected")
+      if (!dstInfo.connected) list.push(dstInfo.mismatch
+        ? "The connected drive is not the destination drive “" + job.dstAnchor.label + "” this job was saved for: choose the destination again"
+        : "Destination drive “" + job.dstAnchor.label + "” is not connected")
       var ms = job.srcAnchor ? "" : Locations.unmountedMedia(src, mounts, home)
       var md = job.dstAnchor ? "" : Locations.unmountedMedia(dst, mounts, home)
       if (ms) list.push("Nothing is mounted at " + ms + " (source)")
       if (md) list.push("Nothing is mounted at " + md + " (destination)")
     }
-    if (runJob.dst && !Options.isRemote(runJob.dst) && Options.deletesOnReceiver(built.argv)) {
+    if (runJob.dst && !Options.isRemote(runJob.dst) && Options.clearsFolders(built.argv)) {
       var inner = mountsInside(runJob.dst)
       if (inner.length) list.push("Refusing to delete: " + inner[0] + " is mounted inside the destination")
     }
@@ -564,6 +567,7 @@ Panel {
   // ------------------------------------------------------------------ drives
   property var mounts: []
   property bool mountsLoaded: false
+  property bool mountsUnknown: false  // lsblk failed, so `mounts` may be out of date
   property string _mountsJson: ""
   property var pendingRun: null      // IPC run waiting for fresh drive info
 
@@ -574,20 +578,21 @@ Panel {
   Process {
     id: lsblk
     command: ["lsblk", "-J", "-o", "NAME,PATH,UUID,LABEL,MOUNTPOINTS,RM,HOTPLUG,TRAN,SIZE,MODEL,FSTYPE,SERIAL"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var parsed = Locations.parseLsblk(text)
-        var json = JSON.stringify(parsed)
-        // Reassigning an identical list would rebuild every binding using it.
-        if (json !== root._mountsJson) { root._mountsJson = json; root.mounts = parsed }
-        root.mountsLoaded = true
-        if (root.pendingRun) {
-          var r = root.pendingRun
-          root.pendingRun = null
-          pendingRunTimeout.stop()
-          root.runProfileNow(r.name, r.dry)
-        }
+    stdout: StdioCollector { id: lsblkOut; waitForEnd: true }
+    onExited: function(code) {
+      var parsed = code === 0 ? Locations.parseLsblk(lsblkOut.text) : []
+      var json = JSON.stringify(parsed)
+      // Short of resources, lsblk ends well with an empty list. That is not an
+      // answer: the last list stays, and jobs that depend on it have to wait.
+      root.mountsUnknown = parsed.length === 0
+      // Reassigning an identical list would rebuild every binding using it.
+      if (!root.mountsUnknown && json !== root._mountsJson) { root._mountsJson = json; root.mounts = parsed }
+      root.mountsLoaded = !root.mountsUnknown
+      if (root.pendingRun) {
+        var r = root.pendingRun
+        root.pendingRun = null
+        pendingRunTimeout.stop()
+        root.runProfileNow(r.name, r.dry)
       }
     }
   }
@@ -608,7 +613,7 @@ Panel {
       if (!root.pendingRun) return
       var name = root.pendingRun.name
       root.pendingRun = null
-      root.mountsLoaded = true
+      root.mountsUnknown = true
       root.report("Sync not started", name + ": could not read the connected drives (lsblk did not answer)")
     }
   }
@@ -706,7 +711,8 @@ Panel {
     : root.scan ? root.scan.percent / 100
     : root.current && root.current.dry ? -1
     : root.progress ? root.progress.percent / 100 : -1
-  readonly property bool busy: runSession.active || auxSession.active || preflight.running || pendingLaunch !== null
+  readonly property bool checking: preflight.running
+  readonly property bool busy: runSession.active || auxSession.active || checking || pendingLaunch !== null
 
   // What a running job is doing right now, in the three lengths the UI needs:
   // "long" for the bar tooltip, "rate" for the log header, "short" for the
@@ -746,7 +752,7 @@ Panel {
     // through, so local paths of a deleting run are resolved first.
     var local = [root.runJob.src, root.runJob.dst].filter(function(p) { return p && !Options.isRemote(p) })
     if (Options.destructiveFlags(r.argv).length && local.length) {
-      // realpath prints one line per path, so a path containing a line break
+      // The answer has one line per path, so a path containing a line break
       // would shift every following line into the wrong slot (the resolved
       // destination read as the home folder, for instance) and quietly defeat
       // the checks.
@@ -757,14 +763,9 @@ Panel {
       preflight.dry = dry
       preflight.argv = r.argv
       preflight.forJob = JSON.stringify(root.runJob)
-      preflight.cancelled = false
-      // The resolved paths, "empty" for a source folder with nothing in it,
-      // then every mount point: lsblk only knows block devices, not network
-      // (NFS, SMB, sshfs) or other FUSE mounts.
-      preflight.command = ["sh", "-c", 'realpath -m -- "$1" "$2" "$3" || exit 1; '
-                           + '[ -d "$1" ] && one=$(find -H "$1" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null) && [ -z "$one" ] && echo empty; '
-                           + 'findmnt -J -l -o TARGET 2>/dev/null; exit 0',
-                           "preflight", root.runJob.src || "/", root.runJob.dst || "/", root.home]
+      var here = function(p) { return p && !Options.isRemote(p) ? p : "/" }
+      preflight.command = ["sh", "-c", Locations.PREFLIGHT, "preflight", here(root.runJob.src), here(root.runJob.dst), root.home]
+      preflight.waiting = true
       preflight.running = true
       return true
     }
@@ -776,42 +777,51 @@ Panel {
     property bool dry: false
     property var argv: []
     property string forJob: ""
-    property bool cancelled: false     // stopped (IPC) while the paths were checked
+    property bool waiting: false       // for its answer; false once the run was stopped or given up
     stdout: StdioCollector { id: preflightOut; waitForEnd: true }
+    stderr: StdioCollector { id: preflightErr; waitForEnd: true }
+    // Without an answer nothing starts. A folder on a network drive whose
+    // server is gone never gives one.
+    function giveUp(message) {
+      if (!waiting) return
+      waiting = false
+      running = false
+      root.preflightFailed(message)
+    }
+    // Nor does an sh that can't be started: it has no exit. Asked a turn later,
+    // when one that did run has been dealt with.
+    onRunningChanged: Qt.callLater(checkStarted)
+    function checkStarted() { if (!running) giveUp("Could not start the checks for this run") }
     onExited: function(code) {
-      if (cancelled) { cancelled = false; return }
+      if (!waiting) return
+      waiting = false
       if (forJob !== JSON.stringify(root.runJob)) return root.preflightFailed("The job changed before the run started")
-      // Three realpath lines (each starting with "/"), then findmnt's JSON
-      // starting with a lone "{". Exactly three lines, or nothing runs.
-      var lines = preflightOut.text.replace(/\n$/, "").split("\n")
-      var json = lines.indexOf("{")
-      var real = json < 0 ? lines : lines.slice(0, json)
-      if (code !== 0) return root.preflightFailed("Could not resolve the local paths")
-      var empty = real.length === 4 && real[3] === "empty"
-      if (empty) real.pop()
-      if (real.length !== 3) return root.preflightFailed("Paths containing line breaks are not supported")
-      var points = []
-      if (json >= 0) {
-        try { points = Locations.parseFindmnt(lines.slice(json).join("\n")) }
-        catch (e) { return root.preflightFailed("Could not read the mount points") }
-      }
+      var found = Locations.parsePreflight(code, preflightOut.text, preflightErr.text)
+      if (found.error) return root.preflightFailed(found.error)
 
       var errors = [], warnings = []
       var j = root.runJob
-      // A slash at the end of the source means its contents, realpath drops it
-      Options.checkSafety(Options.isRemote(j.src) ? j.src : real[0].replace(/\/$/, "") + (/\/$/.test(j.src) ? "/" : ""),
-                          Options.isRemote(j.dst) ? j.dst : real[1], argv, real[2], errors, warnings)
-      if (!Options.isRemote(j.dst) && Options.deletesOnReceiver(argv)) {
-        var inner = root.mountsInside(real[1], points)
+      // A slash at the end of the source means its contents, and is lost there
+      Options.checkSafety(Options.isRemote(j.src) ? j.src : found.src.replace(/\/$/, "") + (/\/$/.test(j.src) ? "/" : ""),
+                          Options.isRemote(j.dst) ? j.dst : found.dst, argv, found.home, errors, warnings)
+      if (!Options.isRemote(j.dst) && Options.clearsFolders(argv)) {
+        var inner = root.mountsInside(found.dst, found.points)
         if (inner.length) errors.push("Refusing to delete: " + inner[0] + " is mounted inside the destination")
       }
       if (errors.length) return root.preflightFailed(errors[0] + " (after following symlinks)")
       // Typical for a drive that isn't mounted, and the run would clear the copy
-      if (empty && !dry && !Options.isRemote(j.src) && Options.deletesOnReceiver(argv))
+      if (found.source === "empty" && !dry && !Options.isRemote(j.src) && Options.deletesOnReceiver(argv))
         return root.preflightFailed("The source folder is empty, so this run would only delete files in the destination. Is its drive mounted?")
       // runs after this process has exited, so busy no longer counts it
       Qt.callLater(root.launchRun, dry, argv)
     }
+  }
+
+  Timer {
+    id: preflightTimeout
+    interval: 120000
+    running: preflight.waiting
+    onTriggered: preflight.giveUp("The folders of this job did not answer within two minutes. Is one of them on a network drive that is unreachable?")
   }
 
   function preflightFailed(message) {
@@ -827,7 +837,6 @@ Panel {
     if (root.pendingRun) {
       root.pendingRun = null
       pendingRunTimeout.stop()
-      root.mountsLoaded = true
       stopped.push("pending run")
     }
     if (root.pendingLaunch) {
@@ -836,7 +845,8 @@ Panel {
       stopped.push("starting run")
     }
     if (preflight.running) {
-      preflight.cancelled = true
+      preflight.waiting = false
+      preflight.running = false
       stopped.push("starting run")
     }
     if (runSession.active) { runSession.stop(); stopped.push(root.current && root.current.dry ? "dry run" : "sync") }
@@ -1507,7 +1517,7 @@ Panel {
     }
     function status(): string {
       var v = root.view
-      if (root.pendingRun || v.pendingLaunch) return "starting"
+      if (root.pendingRun || v.pendingLaunch || v.checking) return "starting"
       if (!v.running) return v.lastStatus || "idle"
       return (v.current && v.current.dry ? "dry run " : "running ")
         + (v.scan || v.progress ? v.shownPercent + "%" : "starting")

@@ -462,6 +462,13 @@ function deletesOnReceiver(argv) {
   return argv.some(function(a) { return /^--(del|delete|delete-(before|during|delay|after|excluded|missing-args))(=|$)/.test(String(a)) })
 }
 
+// Flags with which whole folders on the receiver can lose what is in them:
+// --force clears a folder that is in the way of a file, drives mounted in it
+// included.
+function clearsFolders(argv) {
+  return deletesOnReceiver(argv) || argv.indexOf("--force") >= 0
+}
+
 // Flags that delete on the sender: the source loses files, so the source needs
 // the same protection the destination gets from deletesOnReceiver.
 function removesSource(argv) {
@@ -560,7 +567,7 @@ function checkSafety(src, dst, argv, home, errors, warnings) {
     var top = /\/$/.test(src) ? "" : "/" + s.replace(/^.*\//, "")
     var listed = argv.some(function(a) { return /^--(relative|files-from(=.*)?)$/.test(a) })
     if (s === t) errors.push("Source and destination are the same")
-    else if (isInside(s, t) && deleting) errors.push("The source lies inside the destination: deleting there would remove the source itself")
+    else if (isInside(s, t) && clearsFolders(argv)) errors.push("The source lies inside the destination: deleting there could remove the source itself")
     else if (moving && top && !listed && normalizePath(t + top) === s)
       errors.push("The source is already in the destination, so there is nothing to move")
     else if (moving && isInside(t, s) && !excludes(argv, top + t.slice(s.length)))

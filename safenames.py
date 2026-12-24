@@ -306,7 +306,7 @@ class Options:
 # ---- folders by descriptor
 
 def fd_path(fd):
-    """The path an open folder has right now, or None."""
+    """The path an open folder has right now, or None if it can't be told."""
     try:
         return os.readlink("/proc/self/fd/%d" % fd)
     except OSError:
@@ -314,7 +314,8 @@ def fd_path(fd):
 
 
 def mount_table():
-    """{mount point: file system type} of this system."""
+    """{mount point: file system type} of this system. Without the whole list a
+    mounted drive would look like any other folder."""
     table = {}
     try:
         with open("/proc/self/mountinfo", "rb") as lines:
@@ -324,8 +325,10 @@ def mount_table():
                 for code, char in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
                     point = point.replace(code, char)
                 table[os.fsdecode(point)] = os.fsdecode(rest.split(b" ")[0])
-    except (OSError, IndexError):
-        pass                                       # no /proc: nothing is known about mounts
+    except (OSError, IndexError) as err:
+        raise Refused("cannot list what is mounted (%s)" % (reason(err) if isinstance(err, OSError) else "unknown format"))
+    if "/" not in table:
+        raise Refused("cannot list what is mounted (the list is not complete)")
     return table
 
 
@@ -334,7 +337,8 @@ def open_folder(name, dir_fd, mounts=(), flags=os.O_RDONLY):
     that is a mount point fails with EBUSY: a drive that appeared inside the
     destination is not this job's to empty."""
     fd = os.open(name, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    if mounts and fd_path(fd) in mounts:
+    path = fd_path(fd) if mounts else ""
+    if path is None or path in mounts:             # None: can't be told, so it may be one
         os.close(fd)
         raise OSError(errno.EBUSY, "a drive is mounted here")
     return fd
@@ -707,7 +711,9 @@ class Job:
                 self.hold = True
             return
         here = fd_path(self.base)
-        self.mounts = frozenset(p for p in mount_table() if here and p.startswith(here.rstrip("/") + "/"))
+        if here is None:
+            raise Refused("cannot tell whether a drive is mounted inside the destination")
+        self.mounts = frozenset(p for p in mount_table() if p.startswith(here.rstrip("/") + "/"))
         if self.options.on("one-file-system"):
             top = self.src_base if self.contents else self.src
             self.src_device = os.lstat(top).st_dev if os.path.lexists(top) else None

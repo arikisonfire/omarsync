@@ -168,10 +168,15 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
   root. `/mnt`, `/srv`, `/opt`, `/media`, `/tmp` and `/var` are refused as such,
   but a folder inside them is exactly where a backup belongs and stays allowed.
   The same protection applies to the source of a Move.
-- Before such a run, local paths are resolved with `realpath` and checked again, so
-  a symlink can't smuggle the job into your home folder. Every mount point is
-  checked too: a drive mounted inside the destination is never emptied along with
-  it.
+- Before such a run, local paths are resolved to the folders they really lead to and
+  checked again, so a symlink can't smuggle the job into your home folder, and
+  `Backup` and `backup` are known to be one folder on a FAT drive. Every mount point
+  is checked too, network shares included: what is mounted inside the destination is
+  never emptied along with it. That also goes for `--force`, which clears a folder
+  that is in the way of a file.
+- **What can't be checked doesn't run.** A deleting run needs the list of mounts and a
+  source folder that can be read, and a job on a removable drive needs the list of
+  drives. If one of them can't be had, nothing is started and the popup says why.
 - Source and destination can't be the same folder, however the path is written, and a
   deleting run is refused when one lies inside the other in a way that would destroy
   files.
@@ -273,19 +278,20 @@ rsync 3.5.2 and OpenSSH 10.6p2.
 | Folder → folder on the laptop | Copy and Mirror, dry runs, filters, the delete guards |
 | Laptop → USB hard disk (WD 2 TB, **exFAT**) | Mirror with `--delete`, safety copy, safe file names, drive recognised by UUID, unplugging and plugging back in |
 | Linux server (StartOS) over SSH → the same USB disk | Password login answered in the popup, password remembered in the keyring, `Set up key login`, and a key with a passphrase kept in the keyring |
-| exFAT and FAT32 images on a loop device | Edge cases of safe file names: look-alike collisions, names differing only in case, names that would become `.` or `..`, deletions with `--max-delete`, a symlinked folder on the destination |
+| exFAT and FAT32 images on a loop device | Edge cases of safe file names: look-alike collisions, names differing only in case, names that would become `.` or `..`, deletions with `--max-delete`, a symlinked folder on the destination, and on FAT32 paths typed in another case than on the drive |
 | Random folders and options, over 5,000 jobs, a third of them on exFAT and FAT32 | Safe file names against plain rsync: same files, same deletions, same list of changes |
-| The Omarchy shell in a private session | Two monitors, a locked keyring, wrong and saved passwords, key setup with a real `sshd`, unreadable settings files, a monitor unplugged during a run |
+| The Omarchy shell in a private session | Two monitors, a locked keyring, wrong and saved passwords, key setup with a real `sshd`, unreadable settings files, a monitor unplugged during a run, and a Mirror onto a folder with something mounted in it while `findmnt` or `lsblk` fails, hangs or answers with half a list |
 
 The USB disk and the server were last used with 1.0.5. Safe file names were
-rewritten for 1.0.6, and that version ran on the images and in the private session.
+rewritten for 1.0.6. That version and 1.0.7 ran on the images and in the private
+session.
 
 Automated tests, no shell needed:
 
 ```sh
-node test-options.js        # 32 tests: option catalog, argv, safety guards, parsing, presets
+node test-options.js        # 34 tests: option catalog, argv, safety guards, parsing, presets
 node test-easy.js           #  9 tests: Easy mode questions, answers and summary
-python3 test-safenames.py   # 56 tests: safe file names against a real rsync
+python3 test-safenames.py   # 57 tests: safe file names against a real rsync
 ```
 
 **Not tested yet**, so reports are welcome: laptop-to-laptop over SSH, uploading to
