@@ -171,9 +171,12 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
 - Right before such a run, local paths are resolved to the folders they really lead to
   and checked again, so a symlink can't smuggle the job into your home folder, and
   `Backup` and `backup` are known to be one folder on a FAT drive. Every mount point
-  is checked too, network shares included: what is mounted inside the destination is
-  never emptied along with it. That also goes for `--force`, which clears a folder
-  that is in the way of a file.
+  is checked too, network shares included: a run that would also empty what is
+  mounted inside the destination is refused. That goes for `--force` as well, which
+  clears a folder that is in the way of a file.
+- What is mounted on a server can't be seen from here, nor what gets mounted while
+  rsync is already running. The option *One file system* (`-x`) keeps rsync out of
+  it, but then it also skips what is mounted inside the source.
 - **What can't be checked doesn't run.** A deleting run needs the list of mounts and a
   source folder that can be read, and a job on a removable drive needs the list of
   drives. If one of them can't be had, nothing is started and the popup says why.
