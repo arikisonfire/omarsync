@@ -8,6 +8,7 @@ import qs.Ui
 import "Options.js" as Options
 import "Locations.js" as Locations
 import "Easy.js" as Easy
+import "Shared.js" as Shared
 
 // omaRSYNC, an rsync front end: bar icon (a ring that fills with progress,
 // pulses when SSH needs an answer) and a popup with Job · Options · Filters ·
@@ -51,14 +52,52 @@ Panel {
   implicitHeight: button.implicitHeight
 
   Component.onCompleted: {
+    Shared.join(root)
     // history and profiles reveal paths and hosts: keep them private
     Quickshell.execDetached(["sh", "-c", 'umask 077; mkdir -p -- "$1" "$2" && chmod 700 -- "$1" "$2"', "mkdir", root.configDir, root.stateDir])
-    tightenFiles.restart()
     refreshMounts()
     toolCheck.running = true
   }
 
-  onOpenedChanged: if (opened) { refreshMounts(); sshConfig.reload(); if (!toolCheck.running) toolCheck.running = true }
+  onOpenedChanged: {
+    if (!opened) return
+    followPeers()
+    refreshMounts()
+    checkSaved()
+    sshConfig.reload()
+    if (!toolCheck.running) toolCheck.running = true
+    if (flashText) flashTimer.restart()
+  }
+
+  // ------------------------------------------------------------------ other monitors
+  // Set by Shared.js: this widget on the other monitors' bars, and whether this
+  // one is the first of them
+  property var peers: []
+  property bool first: false
+  readonly property var all: [root].concat(peers)
+  // Whose run the icon, the log and the prompts show: the busy widget, else the
+  // one that ran last
+  readonly property var view: {
+    var last = root
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].busy) return all[i]
+      if (all[i].current && (!last.current || all[i].current.start > last.current.start)) last = all[i]
+    }
+    return last
+  }
+
+  // The popup goes on with the job that was edited last, on whichever monitor
+  property double edited: 0
+  function followPeers() {
+    var last = root
+    root.peers.forEach(function(p) { if (p.edited > last.edited) last = p })
+    if (last === root) return
+    root.job = clone(last.job)
+    root.profileName = last.profileName
+    root.uiMode = last.uiMode
+    root.edited = last.edited
+    if (!root.expert && (root.tab === "options" || root.tab === "filters")) root.tab = "job"
+  }
 
   // ------------------------------------------------------------------ tools
   // Checked at start and on every open, so installing a missing tool needs no
@@ -90,6 +129,7 @@ Panel {
     root.uiMode = mode === "expert" ? "expert" : "easy"
     Qt.callLater(root.adaptSafeNames)
     if (!root.expert && (root.tab === "options" || root.tab === "filters")) root.tab = "job"
+    root.edited = Date.now()
     stateSave.restart()
   }
   property var job: defaultJob()
@@ -107,6 +147,7 @@ Panel {
     for (var k in changes) j[k] = changes[k]
     root.job = j
     root.confirmDestructive = false
+    root.edited = Date.now()
     stateSave.restart()
   }
 
@@ -185,7 +226,7 @@ Panel {
   function setPath(which, text) {
     var changes = {}
     changes[which] = text
-    changes[which + "Anchor"] = Locations.anchorFor(text, root.mounts, root.home)
+    changes[which + "Anchor"] = Locations.anchorFor(text.trim(), root.mounts, root.home)
     patchJob(changes)
   }
 
@@ -193,10 +234,15 @@ Panel {
     patchJob({ src: job.dst, dst: job.src, srcAnchor: job.dstAnchor, dstAnchor: job.srcAnchor })
   }
 
+  // Blanks around a path come from pasting, rsync never gets to see them. The
+  // text itself stays as it is while someone types.
+  readonly property string src: String(job.src || "").trim()
+  readonly property string dst: String(job.dst || "").trim()
+
   // "Copy contents" = trailing slash on a local or remote source directory
-  readonly property bool contentsOnly: /\/$/.test(job.src)
+  readonly property bool contentsOnly: /\/$/.test(src)
   function setContentsOnly(on) {
-    var s = String(job.src || "")
+    var s = root.src
     if (!s) return
     var next = on ? s.replace(/\/*$/, "/") : s.replace(/\/+$/, "")
     if (next === "") next = "/"
@@ -209,17 +255,17 @@ Panel {
     return Locations.absolutePath(path, root.home)
   }
 
-  readonly property var srcInfo: Locations.describe(job.src, job.srcAnchor, mounts, home)
-  readonly property var dstInfo: Locations.describe(job.dst, job.dstAnchor, mounts, home)
+  readonly property var srcInfo: Locations.describe(src, job.srcAnchor, mounts, home)
+  readonly property var dstInfo: Locations.describe(dst, job.dstAnchor, mounts, home)
   readonly property var runJob: {
-    var dst = resolvedPath(job.dst, job.dstAnchor) || job.dst
+    var dst = resolvedPath(root.dst, job.dstAnchor) || root.dst
     var opts = job.opts
     // A relative backup dir lives inside the destination; spelled out for a
-    // local one, because safe file names needs it absolute.
+    // local one, so everything that looks at it sees where that is.
     var bdir = String(opts.backupDir || "")
-    if (bdir && bdir.charAt(0) !== "/" && dst.charAt(0) === "/" && !Options.isRemote(dst))
+    if (bdir && !/^(\/|~(\/|$))/.test(bdir) && dst.charAt(0) === "/" && !Options.isRemote(dst))
       opts = Object.assign({}, opts, { backupDir: dst.replace(/\/+$/, "") + "/" + bdir })
-    var src = resolvedPath(job.src, job.srcAnchor) || job.src
+    var src = resolvedPath(root.src, job.srcAnchor) || root.src
     // FAT32 keeps times in 2 s steps: without a tolerance every run copies all
     opts = Locations.fatTimeOpts(opts, src, dst, mounts, home)
     return { src: src, dst: dst,
@@ -244,10 +290,10 @@ Panel {
     if (!dstInfo.connected) list.push(dstInfo.mismatch
       ? "The connected drive is not the destination drive “" + job.dstAnchor.label + "” this job was saved for: choose the destination again"
       : "Destination drive “" + job.dstAnchor.label + "” is not connected")
-    if (!mountsLoaded && (mediaPath(job.src) || mediaPath(job.dst))) list.push("Checking drives …")
+    if (!mountsLoaded && (mediaPath(src) || mediaPath(dst))) list.push("Checking drives …")
     else {
-      var ms = job.srcAnchor ? "" : Locations.unmountedMedia(job.src, mounts, home)
-      var md = job.dstAnchor ? "" : Locations.unmountedMedia(job.dst, mounts, home)
+      var ms = job.srcAnchor ? "" : Locations.unmountedMedia(src, mounts, home)
+      var md = job.dstAnchor ? "" : Locations.unmountedMedia(dst, mounts, home)
       if (ms) list.push("Nothing is mounted at " + ms + " (source)")
       if (md) list.push("Nothing is mounted at " + md + " (destination)")
     }
@@ -269,15 +315,19 @@ Panel {
   readonly property string srcFs: Locations.limitedFs(runJob.src, mounts, home)
   readonly property string dstFs: Locations.limitedFs(runJob.dst, mounts, home)
   readonly property string safeDirection: srcFs && !dstFs ? "from" : "to"
+  // The system's Python, not the one mise puts first in the search path: only
+  // that one has python-gobject for the file chooser. -I keeps modules lying
+  // around in other folders out.
+  readonly property var python: ["/usr/bin/python3", "-I"]
   function runArgv(argv) {
     if (!Options.isOn(root.job.opts, "safeNames")) return argv
-    return ["python3", root.safeNamesHelper, root.safeDirection].concat(argv)
+    return root.python.concat([root.safeNamesHelper, root.safeDirection], argv)
   }
   // Includes deleting flags typed into Extra arguments
   readonly property bool destructive: Options.destructiveFlags(built.argv).length > 0
 
   // The SSH side of the job, if any
-  readonly property string remotePath: Options.sshTarget(job.src) ? job.src : (Options.sshTarget(job.dst) ? job.dst : "")
+  readonly property string remotePath: Options.sshTarget(src) ? src : (Options.sshTarget(dst) ? dst : "")
   // user@hostname exactly as ssh will use it (resolved with `ssh -G`, so
   // aliases and User/HostName from ~/.ssh/config are applied). Passwords are
   // stored and handed out only for this identity.
@@ -348,36 +398,43 @@ Panel {
   // ------------------------------------------------------------------ persisted state
   property var profiles: []
   property var history: []
-  property bool stateLoaded: false
+  readonly property bool stateLoaded: stateFile.ready
+  readonly property bool historyLoaded: historyFile.ready
 
-  FileView {
+  // Each widget writes the same two files, so all of them have to know the same
+  function setProfiles(list) { root.all.forEach(function(p) { p.profiles = list }) }
+  function setHistory(list) { root.all.forEach(function(p) { p.history = list }) }
+  // A widget that comes later (a monitor was plugged in) takes them from the
+  // others, who may know of changes that are not in the file yet
+  onStateLoadedChanged: root.peers.forEach(function(p) { if (p.stateLoaded) root.profiles = p.profiles })
+  onHistoryLoadedChanged: root.peers.forEach(function(p) { if (p.historyLoaded) root.history = p.history })
+
+  JsonFile {
     id: stateFile
     path: root.configDir + "/state.json"
-    atomicWrites: true
-    printErrors: false
-    onLoaded: {
-      try {
-        var d = JSON.parse(text())
-        if (Array.isArray(d.profiles)) root.profiles = d.profiles.filter(function(p) { return p && p.name && p.job })
-        if (d.last && typeof d.last === "object") root.job = root.sanitizeJob(d.last)
-        if (d.ui && d.ui.mode === "expert") root.uiMode = "expert"
-      } catch (e) { console.warn("rsync: state.json unreadable, starting fresh") }
-      root.stateLoaded = true
+    take: function(d) {
+      if (!d || typeof d !== "object" || Array.isArray(d) || (d.profiles !== undefined && !Array.isArray(d.profiles))) return false
+      root.profiles = (d.profiles || []).filter(function(p) { return p && typeof p.name === "string" && p.name && p.job })
+        .map(function(p) { return { name: p.name, job: root.sanitizeJob(p.job), saved: p.saved } })
+      if (d.last && typeof d.last === "object") root.job = root.sanitizeJob(d.last)
+      if (d.ui && d.ui.mode === "expert") root.uiMode = "expert"
+      return true
     }
-    onLoadFailed: root.stateLoaded = true
+    give: function() { return { version: 1, ui: { mode: root.uiMode }, profiles: root.profiles, last: root.job } }
+    onProblem: function(message) { root.report(root.appName + " profiles", message) }
   }
 
-  FileView {
+  JsonFile {
     id: historyFile
     path: root.stateDir + "/history.json"
-    atomicWrites: true
-    printErrors: false
-    onLoaded: {
-      try {
-        var d = JSON.parse(text())
-        if (Array.isArray(d)) root.history = d.filter(function(h) { return h && h.id && h.job })
-      } catch (e) { console.warn("rsync: history.json unreadable") }
+    take: function(d) {
+      if (!Array.isArray(d)) return false
+      root.history = d.filter(function(h) { return h && typeof h.id === "string" && h.job })
+        .map(function(h) { return Object.assign({}, h, { job: root.sanitizeJob(h.job) }) })
+      return true
     }
+    give: function() { return root.history.slice(0, root.historyLimit) }
+    onProblem: function(message) { root.report(root.appName + " history", message) }
   }
 
   FileView {
@@ -392,23 +449,7 @@ Panel {
   Timer {
     id: stateSave
     interval: 600
-    onTriggered: {
-      if (!root.stateLoaded) return
-      stateFile.setText(JSON.stringify({ version: 1, ui: { mode: root.uiMode }, profiles: root.profiles, last: root.job }, null, 1) + "\n")
-      tightenFiles.restart()
-    }
-  }
-
-  // FileView writes atomically: it creates the replacement with the default
-  // umask (0644) and renames it over the old file, so the mode of the files
-  // themselves is out of our hands and only the 0700 directories protect them.
-  // Paths, host names and profiles are private, so tighten the files too, once
-  // the rename has landed.
-  Timer {
-    id: tightenFiles
-    interval: 1500
-    onTriggered: Quickshell.execDetached(["sh", "-c", 'chmod 600 -- "$1" "$2" 2>/dev/null; exit 0',
-                                          "chmod", root.configDir + "/state.json", root.stateDir + "/history.json"])
+    onTriggered: stateFile.save()
   }
 
   function sanitizeJob(j) {
@@ -439,6 +480,7 @@ Panel {
     if (d) job.dst = d
     root.job = job
     root.confirmDestructive = false
+    root.edited = Date.now()
     // Adapted to the drives right away, not a moment later: a run started
     // straight after loading (IPC, Run again) must see the final job, or its
     // preflight discards it as changed.
@@ -452,7 +494,7 @@ Panel {
     if (!name) return
     var list = root.profiles.filter(function(p) { return p.name !== name })
     list.unshift({ name: name, job: clone(root.job), saved: Date.now() })
-    root.profiles = list
+    root.setProfiles(list)
     root.profileName = name
     stateSave.restart()
   }
@@ -461,20 +503,16 @@ Panel {
   Timer { id: armedProfileReset; interval: 4000; onTriggered: root.armedProfile = "" }
 
   function deleteProfile(name) {
-    root.profiles = root.profiles.filter(function(p) { return p.name !== name })
+    root.setProfiles(root.profiles.filter(function(p) { return p.name !== name }))
     if (root.profileName === name) root.profileName = ""
     stateSave.restart()
   }
 
-  function saveHistory() {
-    historyFile.setText(JSON.stringify(root.history.slice(0, root.historyLimit), null, 1) + "\n")
-    tightenFiles.restart()
+  function changeHistory(list) {
+    root.setHistory(list)
+    historyFile.save()
   }
-
-  function deleteHistory(id) {
-    root.history = root.history.filter(function(h) { return h.id !== id })
-    saveHistory()
-  }
+  function deleteHistory(id) { changeHistory(root.history.filter(function(h) { return h.id !== id })) }
 
   // Quick picks for a path field: recent locations, connected drives, SSH hosts
   function choicesFor(which) {
@@ -571,10 +609,7 @@ Panel {
       var name = root.pendingRun.name
       root.pendingRun = null
       root.mountsLoaded = true
-      var why = name + ": could not read the connected drives (lsblk did not answer)"
-      if (root.notify)
-        Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--", "Sync not started", root.escapeMarkup(why)])
-      root.flash(why)
+      root.report("Sync not started", name + ": could not read the connected drives (lsblk did not answer)")
     }
   }
 
@@ -586,9 +621,10 @@ Panel {
     if (pickerProc.running) return
     root.browseTarget = target
     root.browseMode = mode
-    var current = target === "src" || target === "dst" ? resolvedPath(job[target], job[target + "Anchor"]) : String(job.opts[target] || "")
+    var current = target === "src" || target === "dst" ? resolvedPath(root[target], job[target + "Anchor"])
+      : Locations.absolutePath(String(job.opts[target] || "").trim(), root.home)
     var start = current && !Options.isRemote(current) ? current.replace(/\/[^\/]*$/, "") || "/" : root.home
-    pickerProc.command = ["python3", root.picker, mode, mode === "folder" ? "Choose folder" : "Choose file", start]
+    pickerProc.command = root.python.concat([root.picker, mode, mode === "folder" ? "Choose folder" : "Choose file", start])
     // The popup is a layer surface above normal windows; step aside for the dialog.
     root.close()
     pickerProc.running = true
@@ -599,7 +635,9 @@ Panel {
     stdout: StdioCollector { id: pickerOut; waitForEnd: true }
     onExited: function(code) {
       var path = pickerOut.text.replace(/\n$/, "")
-      if (code === 0 && path) {
+      if (code === 0 && path !== path.trim()) {
+        root.flash("Names that start or end with a blank are not supported: rename “" + path + "” first")
+      } else if (code === 0 && path) {
         if (root.browseTarget === "src" || root.browseTarget === "dst") {
           // A picked folder as source means "copy its contents" unless the user
           // already chose otherwise.
@@ -618,8 +656,15 @@ Panel {
 
   // ------------------------------------------------------------------ transient message
   property string flashText: ""
-  function flash(t) { root.flashText = t; flashTimer.restart() }
-  Timer { id: flashTimer; interval: 5000; onTriggered: root.flashText = "" }
+  // With the popup closed the message waits for it to open
+  function flash(t) { root.flashText = t; if (root.opened) flashTimer.restart(); else flashTimer.stop() }
+  Timer { id: flashTimer; interval: Math.max(5000, root.flashText.length * 60); onTriggered: root.flashText = "" }
+  // Something went wrong while the popup may be closed
+  function report(title, message) {
+    root.flash(message)
+    if (root.notify && !root.opened)
+      Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--", title, root.escapeMarkup(message)])
+  }
 
   // ------------------------------------------------------------------ running
   property var current: null          // { id, start, dry, job, command }
@@ -680,12 +725,17 @@ Panel {
   // The command as it would run, for the preview and both Copy buttons
   readonly property string commandText: Options.commandLine(root.runArgv(root.built.argv))
   property bool confirmDestructive: false
+  readonly property string confirmText: Options.deletesOnReceiver(built.argv) || Options.removesSource(built.argv)
+    ? "This run deletes files. Click again to confirm."
+    : "This run can replace whole folders or write to devices. Click again to confirm."
 
   ListModel { id: itemModel }
   ListModel { id: logModel }
+  readonly property var changedItems: itemModel
+  readonly property var messages: logModel
 
   function startRun(dry) {
-    if (root.busy) return false
+    if (root.view.busy) return false
     root.refreshMounts()
     var r = Options.runArgs(root.runJob, root.defaultRsh, dry)
     if (r.errors.length || root.blockers.length) { root.tab = "job"; return false }
@@ -708,9 +758,12 @@ Panel {
       preflight.argv = r.argv
       preflight.forJob = JSON.stringify(root.runJob)
       preflight.cancelled = false
-      // The resolved paths, then every mount point: lsblk only knows block
-      // devices, not network (NFS, SMB, sshfs) or other FUSE mounts.
-      preflight.command = ["sh", "-c", 'realpath -m -- "$1" "$2" "$3" || exit 1; findmnt -J -l -o TARGET 2>/dev/null; exit 0',
+      // The resolved paths, "empty" for a source folder with nothing in it,
+      // then every mount point: lsblk only knows block devices, not network
+      // (NFS, SMB, sshfs) or other FUSE mounts.
+      preflight.command = ["sh", "-c", 'realpath -m -- "$1" "$2" "$3" || exit 1; '
+                           + '[ -d "$1" ] && one=$(find -H "$1" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null) && [ -z "$one" ] && echo empty; '
+                           + 'findmnt -J -l -o TARGET 2>/dev/null; exit 0',
                            "preflight", root.runJob.src || "/", root.runJob.dst || "/", root.home]
       preflight.running = true
       return true
@@ -734,6 +787,8 @@ Panel {
       var json = lines.indexOf("{")
       var real = json < 0 ? lines : lines.slice(0, json)
       if (code !== 0) return root.preflightFailed("Could not resolve the local paths")
+      var empty = real.length === 4 && real[3] === "empty"
+      if (empty) real.pop()
       if (real.length !== 3) return root.preflightFailed("Paths containing line breaks are not supported")
       var points = []
       if (json >= 0) {
@@ -743,13 +798,17 @@ Panel {
 
       var errors = [], warnings = []
       var j = root.runJob
-      Options.checkSafety(Options.isRemote(j.src) ? j.src : real[0], Options.isRemote(j.dst) ? j.dst : real[1],
-                          argv, real[2], errors, warnings)
+      // A slash at the end of the source means its contents, realpath drops it
+      Options.checkSafety(Options.isRemote(j.src) ? j.src : real[0].replace(/\/$/, "") + (/\/$/.test(j.src) ? "/" : ""),
+                          Options.isRemote(j.dst) ? j.dst : real[1], argv, real[2], errors, warnings)
       if (!Options.isRemote(j.dst) && Options.deletesOnReceiver(argv)) {
         var inner = root.mountsInside(real[1], points)
         if (inner.length) errors.push("Refusing to delete: " + inner[0] + " is mounted inside the destination")
       }
       if (errors.length) return root.preflightFailed(errors[0] + " (after following symlinks)")
+      // Typical for a drive that isn't mounted, and the run would clear the copy
+      if (empty && !dry && !Options.isRemote(j.src) && Options.deletesOnReceiver(argv))
+        return root.preflightFailed("The source folder is empty, so this run would only delete files in the destination. Is its drive mounted?")
       // runs after this process has exited, so busy no longer counts it
       Qt.callLater(root.launchRun, dry, argv)
     }
@@ -757,21 +816,40 @@ Panel {
 
   function preflightFailed(message) {
     root.tab = "job"
-    root.flash(message)
-    if (root.notify && !root.opened)
-      Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--", "Sync not started", root.escapeMarkup(message)])
+    root.report("Sync not started", message)
   }
 
-  // The Log tab's Stop button; the IPC stop() additionally cancels a pending
+  // The Log tab's Stop button; stopAll() (IPC) additionally cancels a pending
   // run and the SSH helpers.
   function stopRun() { runSession.stop() }
+  function stopAll() {
+    var stopped = []
+    if (root.pendingRun) {
+      root.pendingRun = null
+      pendingRunTimeout.stop()
+      root.mountsLoaded = true
+      stopped.push("pending run")
+    }
+    if (root.pendingLaunch) {
+      root.pendingLaunch = null
+      pendingLaunchTimeout.stop()
+      stopped.push("starting run")
+    }
+    if (preflight.running) {
+      preflight.cancelled = true
+      stopped.push("starting run")
+    }
+    if (runSession.active) { runSession.stop(); stopped.push(root.current && root.current.dry ? "dry run" : "sync") }
+    if (auxSession.active) { auxSession.stop(); stopped.push(root.auxKind === "setup" ? "key setup" : "connection test") }
+    return stopped
+  }
 
   // A run waiting for its user@host to be resolved
   property var pendingLaunch: null   // { dry, argv, forJob }
 
   // keyringChecked: the wait below is over (resolved, or given up on)
   function launchRun(dry, argv, keyringChecked) {
-    if (root.busy) return false
+    if (root.view.busy) return false
     // An IPC run or a rerun from the history has just loaded its job, and the
     // new job's user@host isn't resolved yet. Starting now would leave the
     // saved password unused, so resolve it first.
@@ -784,6 +862,7 @@ Panel {
     }
     argv = root.runArgv(argv)
 
+    root.flashText = ""
     itemModel.clear()
     logModel.clear()
     root.progress = null
@@ -791,7 +870,7 @@ Panel {
     root._stats = {}
     root.counts = { "new": 0, update: 0, "delete": 0, attr: 0 }
     root.notDeleted = 0
-    root._live = { counts: { "new": 0, update: 0, "delete": 0, attr: 0 }, listed: {}, items: [], logs: [], progress: null,
+    root._live = { counts: { "new": 0, update: 0, "delete": 0, attr: 0 }, listed: {}, items: [], logs: [], errors: [], progress: null,
                    notDeleted: 0, lastNotDeleted: "", dirty: false }
     root.lastExit = -1
     root.runEnd = 0
@@ -849,8 +928,7 @@ Panel {
       var drop = Math.min(logModel.count + l.logs.length - 400, logModel.count)
       if (drop > 0) logModel.remove(0, drop)
       logModel.append(l.logs.slice(-400))
-      var errs = l.logs.filter(function(e) { return e.error }).map(function(e) { return e.text })
-      if (errs.length) root.lastErrors = root.lastErrors.concat(errs).slice(-4)
+      root.lastErrors = l.errors.slice()
       l.logs = []
     }
     root.counts = Object.assign({}, l.counts)
@@ -865,10 +943,16 @@ Panel {
     onTriggered: root.flushLive()
   }
 
+  // The log keeps 400 lines and the history the last 4 errors, so nothing more
+  // is held back either, however much a run has to say.
   function appendLog(text, isError) {
-    if (root._live) {
-      root._live.logs.push({ text: text, error: isError })
-      root._live.dirty = true
+    if (text.length > 2000) text = text.slice(0, 2000) + " …"
+    var l = root._live
+    if (l) {
+      if (l.logs.length >= 800) l.logs = l.logs.slice(-400)
+      l.logs.push({ text: text, error: isError })
+      if (isError) l.errors = l.errors.concat([text]).slice(-4)
+      l.dirty = true
       return
     }
     if (logModel.count >= 400) logModel.remove(0, 50)
@@ -947,8 +1031,7 @@ Panel {
       code: code, status: root.lastStatus, exitText: stopped ? "Stopped" : Options.exitText(code),
       stats: root.stats, counts: root.counts, notDeleted: root.notDeleted, errors: root.lastErrors
     }
-    root.history = [entry].concat(root.history).slice(0, root.historyLimit)
-    root.saveHistory()
+    root.changeHistory([entry].concat(root.history).slice(0, root.historyLimit))
     if (root.notify) {
       var title = (cur.dry ? "Dry run " : "Sync ") + (root.lastStatus === "ok" ? "finished" : root.lastStatus === "stopped" ? "stopped" : root.lastStatus === "partial" ? "partly finished" : "failed")
       // the notification daemon renders markup: escape paths and file names
@@ -987,7 +1070,7 @@ Panel {
   }
 
   function testConnection() {
-    if (root.busy || !root.sshHostArg()) return
+    if (root.view.busy || !root.sshHostArg()) return
     root.auxKind = "test"
     root.auxResult = "Connecting to " + root.sshHostArg() + " …"
     root.auxOk = false
@@ -1003,7 +1086,7 @@ Panel {
   // .pub from a key that has none (passphrase asked in the popup).
   readonly property string setupKeyFile: Locations.absolutePath(String(job.opts.sshIdentity || "").trim(), root.home) || (root.home + "/.ssh/id_ed25519")
   function setupKeyLogin() {
-    if (root.busy || !root.sshHostArg()) return
+    if (root.view.busy || !root.sshHostArg()) return
     var base = sshBaseArgs()
     var copyArgs = []
     // Hand -p, -o, -F and -J of the remote shell on to ssh-copy-id, spelled
@@ -1018,7 +1101,8 @@ Panel {
       else copyArgs.push("-" + m[1], value)
     }
     copyArgs.push("--", root.sshHostArg())
-    var script = 'set -e; umask 077; key=$1; shift; mkdir -p -m 700 "${key%/*}"; '
+    // ssh-copy-id wants ~/.ssh even for a key that lives elsewhere
+    var script = 'set -e; umask 077; key=$1; shift; mkdir -p -m 700 "${key%/*}" ~/.ssh; '
       + 'if [ ! -f "$key" ]; then echo "Creating $key" >&2; ssh-keygen -q -t ed25519 -C omarchy-rsync -f "$key"; fi; '
       + 'if [ ! -f "$key.pub" ]; then echo "Deriving $key.pub" >&2; '
       + 'ssh-keygen -y -f "$key" > "$key.pub.new" || { rm -f -- "$key.pub.new"; exit 1; }; mv -- "$key.pub.new" "$key.pub"; fi; '
@@ -1137,17 +1221,15 @@ Panel {
     var key = root.passphrasePromptKey(text)
     if (root.keyringUsedInSession && root.rememberablePassword(p)) {
       // The stored password was just rejected.
-      root.promptNote = "The saved password was rejected and has been removed from the keyring."
-      Quickshell.execDetached(["bash", root.helper, "forget", p.keyringTarget])
+      root.promptNote = "The saved password was rejected."
+      root.forgetRejected(id, "forget", p.keyringTarget)
       root.keyringUsedInSession = false
-      if (p.keyringTarget === root.keyringTarget) root.savedPassword = false
     }
     if (key && root.keyringKeysUsed.indexOf(key) >= 0) {
       // It was checked when saved, so the key's passphrase has changed since.
-      root.promptNote = "The saved passphrase no longer unlocks this key and has been removed from the keyring."
-      Quickshell.execDetached(["bash", root.helper, "forget-key", key])
+      root.promptNote = "The saved passphrase no longer unlocks this key."
+      root.forgetRejected(id, "forget-key", key)
       root.keyringKeysUsed = root.keyringKeysUsed.filter(function(k) { return k !== key })
-      if (key === root.setupKeyFile) root.savedPassphrase = false
     }
     // Another password prompt means the remembered one did not work.
     if (target) root.pendingSecret = ""
@@ -1160,7 +1242,7 @@ Panel {
     root.prompts = root.prompts.filter(function(q) { return q.source !== source }).concat([p])
     // Never pop up on our own: the popup takes keyboard focus, and whatever
     // the user is typing elsewhere could end up in the password field.
-    if (!root.opened && root.notify)
+    if (root.notify && !root.all.some(function(w) { return w.opened }))
       Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--", root.appName + " needs your input",
                                root.escapeMarkup(root.promptHeadline(p) + ". Click the rs icon in the bar.")])
   }
@@ -1262,7 +1344,7 @@ Panel {
     root.pendingSecret = ""
     proc.exited.connect(function(code) {
       if (code !== 0) root.flash("Could not save the password: the login keyring is missing or locked. The sync is not affected.")
-      root.checkSaved()
+      root.keyringChanged()
     })
     proc.running = true
   }
@@ -1275,24 +1357,33 @@ Panel {
       root.flash(code === 0 ? "The passphrase of " + root.fileName(key) + " is saved in the keyring"
         : code === 2 ? "Not saved: that passphrase does not unlock " + key
         : "Could not save the passphrase: the login keyring is missing or locked")
-      root.checkSaved()
+      root.keyringChanged()
     })
     proc.running = true
   }
 
+  // what: "forget" a password or "forget-key" a passphrase; done(removed) is
+  // told whether it is really gone
+  function forget(what, name, done) {
+    var proc = stdinProcess.createObject(root, { command: ["bash", root.helper, what, name], payload: "" })
+    proc.exited.connect(function(code) { done(code === 0); root.keyringChanged() })
+    proc.running = true
+  }
+  readonly property string notRemoved: "could not be removed from the keyring: it is missing or locked"
   function forgetPassword() {
-    if (!root.keyringTarget) return
-    var proc = stdinProcess.createObject(root, { command: ["bash", root.helper, "forget", root.keyringTarget], payload: "" })
-    proc.exited.connect(function() { root.checkSaved() })
-    proc.running = true
+    if (root.keyringTarget) forget("forget", root.keyringTarget, function(gone) { if (!gone) root.flash("The saved password " + root.notRemoved) })
   }
-
   function forgetPassphrase() {
-    var proc = stdinProcess.createObject(root, { command: ["bash", root.helper, "forget-key", root.setupKeyFile], payload: "" })
-    proc.exited.connect(function() { root.checkSaved() })
-    proc.running = true
+    forget("forget-key", root.setupKeyFile, function(gone) { if (!gone) root.flash("The saved passphrase " + root.notRemoved) })
+  }
+  // A saved secret that did not work, told in the question that follows it
+  function forgetRejected(id, what, name) {
+    forget(what, name, function(gone) {
+      if (root.prompt && root.prompt.id === id) root.promptNote += " It " + (gone ? "has been removed from the keyring." : root.notRemoved + ".")
+    })
   }
 
+  function keyringChanged() { root.all.forEach(function(p) { p.checkSaved() }) }
   function checkSaved() {
     if (hasSecret.running) { hasSecret.again = true; return }
     // one exit status per question: 0 = saved
@@ -1362,7 +1453,7 @@ Panel {
   Timer { id: rerunReset; interval: 4000; onTriggered: root.confirmRerun = "" }
 
   function rerun(h) {
-    if (root.busy) return
+    if (root.view.busy) return
     if (root.confirmRerun !== h.id) { root.confirmRerun = h.id; rerunReset.restart(); return }
     root.confirmRerun = ""
     root.loadJob(h.job)
@@ -1374,7 +1465,7 @@ Panel {
   // ------------------------------------------------------------------ IPC
   function runProfile(name, dry) {
     if (!root.profiles.some(function(p) { return p.name === name })) return "no such profile"
-    if (root.busy || root.pendingRun) return "busy"
+    if (root.view.busy || root.pendingRun) return "busy"
     // Drive paths must be checked against fresh lsblk data first.
     root.pendingRun = { name: name, dry: dry }
     root.mountsLoaded = false
@@ -1384,22 +1475,19 @@ Panel {
   }
 
   function runProfileNow(name, dry) {
-    for (var i = 0; i < root.profiles.length; i++) {
-      if (root.profiles[i].name !== name) continue
-      if (root.busy) return "busy"
-      root.loadJob(root.profiles[i].job)
-      root.profileName = name
-      if (root.blockers.length) {
-        if (root.notify) Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--", "Sync not started", root.escapeMarkup(name + ": " + root.blockers.join("; "))])
-        return "blocked: " + root.blockers.join("; ")
-      }
-      root.confirmDestructive = true   // an explicit IPC call is the confirmation
-      return root.startRun(dry) ? "started" : "not started"
-    }
-    return "no such profile"
+    var profile = root.profiles.filter(function(p) { return p.name === name })[0]
+    if (!profile) return
+    if (root.view.busy) return root.report("Sync not started", name + ": another run is in progress")
+    root.loadJob(profile.job)
+    root.profileName = name
+    if (root.blockers.length) return root.report("Sync not started", name + ": " + root.blockers.join("; "))
+    root.confirmDestructive = true   // an explicit IPC call is the confirmation
+    root.startRun(dry)
   }
 
   IpcHandler {
+    // one of the widgets answers for all of them
+    enabled: root.first
     target: "io.github.arikisonfire.rsync.jobs"
     // Run a saved profile, e.g. from a keybinding or a systemd timer:
     //   omarchy-shell io.github.arikisonfire.rsync.jobs run "Laptop → USB"
@@ -1407,23 +1495,7 @@ Panel {
     function dryRun(profile: string): string { return root.runProfile(profile, true) }
     function stop(): string {
       var stopped = []
-      if (root.pendingRun) {
-        root.pendingRun = null
-        pendingRunTimeout.stop()
-        root.mountsLoaded = true
-        stopped.push("pending run")
-      }
-      if (root.pendingLaunch) {
-        root.pendingLaunch = null
-        pendingLaunchTimeout.stop()
-        stopped.push("starting run")
-      }
-      if (preflight.running) {
-        preflight.cancelled = true
-        stopped.push("starting run")
-      }
-      if (runSession.active) { runSession.stop(); stopped.push(root.current && root.current.dry ? "dry run" : "sync") }
-      if (auxSession.active) { auxSession.stop(); stopped.push(root.auxKind === "setup" ? "key setup" : "connection test") }
+      root.all.forEach(function(p) { stopped = stopped.concat(p.stopAll()) })
       return stopped.length ? "stopping " + stopped.join(", ") : "nothing to stop"
     }
     function show(tab: string): void {
@@ -1434,10 +1506,11 @@ Panel {
       root.open()
     }
     function status(): string {
-      if (root.pendingRun || root.pendingLaunch) return "starting"
-      if (!root.running) return root.lastStatus || "idle"
-      return (root.current && root.current.dry ? "dry run " : "running ")
-        + (root.scan || root.progress ? root.shownPercent + "%" : "starting")
+      var v = root.view
+      if (root.pendingRun || v.pendingLaunch) return "starting"
+      if (!v.running) return v.lastStatus || "idle"
+      return (v.current && v.current.dry ? "dry run " : "running ")
+        + (v.scan || v.progress ? v.shownPercent + "%" : "starting")
     }
   }
 
@@ -1445,7 +1518,10 @@ Panel {
   // "done" badge shows briefly after a successful run
   property bool justFinished: false
   Timer { id: doneBadge; interval: 6000; onTriggered: root.justFinished = false }
-  onLastStatusChanged: if (lastStatus === "ok") { justFinished = true; doneBadge.restart() }
+  onLastStatusChanged: {
+    justFinished = lastStatus === "ok"     // not for the run after it
+    if (justFinished) doneBadge.restart()
+  }
 
   readonly property string iconBadge: root.prompt ? "prompt"
     : root.running && root.current && root.current.dry ? "dry"
@@ -1462,16 +1538,16 @@ Panel {
         color: button.foreground
         urgent: button.activeColor
         fontFamily: button.fontFamily
-        running: root.busy && root.prompt === null
-        progress: root.ringProgress
-        badge: root.iconBadge
+        running: root.view.busy && root.view.prompt === null
+        progress: root.view.ringProgress
+        badge: root.view.iconBadge
       }
     }
-    tooltipText: root.prompt ? root.appName + " needs your input"
-      : root.running ? (root.current && root.current.dry ? "Dry run (nothing is changed) · " : "Syncing · ") + root.runDetail("long")
-      : root.lastStatus ? root.appName + ": last run " + root.lastStatus : root.appName
+    tooltipText: root.view.prompt ? root.appName + " needs your input"
+      : root.view.running ? (root.view.current && root.view.current.dry ? "Dry run (nothing is changed) · " : "Syncing · ") + root.view.runDetail("long")
+      : root.view.lastStatus ? root.appName + ": last run " + root.view.lastStatus : root.appName
     onPressed: function(b) {
-      if (b === Qt.RightButton && root.running) { root.tab = "log"; root.open() }
+      if (b === Qt.RightButton && root.view.running) { root.tab = "log"; root.open() }
       else root.toggle()
     }
 
@@ -1511,9 +1587,9 @@ Panel {
             color: root.fg
             urgent: Commons.Color.urgent
             fontFamily: root.ff
-            running: root.busy && root.prompt === null
-            progress: root.ringProgress
-            badge: root.iconBadge
+            running: root.view.busy && root.view.prompt === null
+            progress: root.view.ringProgress
+            badge: root.view.iconBadge
             animate: root.opened
             anchors.verticalCenter: parent.verticalCenter
           }
@@ -1537,14 +1613,15 @@ Panel {
               textFormat: Text.PlainText
               width: parent.width
               elide: Text.ElideRight
-              text: root.prompt ? "WAITING FOR YOU"
-                : root.running ? (root.current && root.current.dry ? "DRY RUN " : "SYNCING ")
-                    + (root.scan || (root.progress && !(root.current && root.current.dry)) ? root.shownPercent + "%" : "· CHECKING")
-                    + " · " + root.elapsed
-                : root.authState === "checking" && root.busy ? "LOGGING IN"
-                : auxSession.active ? "CONNECTING"
-                : root.lastStatus ? "LAST RUN: " + root.lastStatus.toUpperCase() : "READY"
-              color: root.prompt || root.lastStatus === "failed" ? Commons.Color.urgent : root.dim
+              readonly property var run: root.view
+              text: run.prompt ? "WAITING FOR YOU"
+                : run.running ? (run.current && run.current.dry ? "DRY RUN " : "SYNCING ")
+                    + (run.scan || (run.progress && !(run.current && run.current.dry)) ? run.shownPercent + "%" : "· CHECKING")
+                    + " · " + run.elapsed
+                : run.authState === "checking" && run.busy ? "LOGGING IN"
+                : run.auxRunning ? "CONNECTING"
+                : run.lastStatus ? "LAST RUN: " + run.lastStatus.toUpperCase() : "READY"
+              color: run.prompt || run.lastStatus === "failed" ? Commons.Color.urgent : root.dim
               font.family: root.ff
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -1581,7 +1658,7 @@ Panel {
               { value: "options", label: "Options" },
               { value: "filters", label: "Filters" + (root.job.filters.length ? " " + root.job.filters.length : "") },
               { value: "history", label: "History" },
-              { value: "log", label: root.running ? "Log •" : "Log" }
+              { value: "log", label: root.view.running ? "Log •" : "Log" }
             ].filter(function(t) { return root.expert || (t.value !== "options" && t.value !== "filters") })
             onChanged: function(v) { root.tab = v }
           }
@@ -1592,23 +1669,25 @@ Panel {
         // ---- SSH prompt card
         PromptCard {
           width: parent.width
-          visible: root.prompt !== null
-          panel: root
+          visible: root.view.prompt !== null
+          panel: root.view
+          open: root.opened
         }
 
         Text {
-          visible: root.authState !== "" && (root.prompt === null || root.authState === "ok")
+          readonly property var run: root.view
+          visible: run.authState !== "" && (run.prompt === null || run.authState === "ok")
           width: parent.width
           wrapMode: Text.WordWrap
           textFormat: Text.PlainText
-          text: root.authState === "checking"
-              ? root.icons.key + (root.authKey
-                  ? "  Unlocking the key " + root.fileName(root.authKey) + (root.authFromKeyring ? " with the saved passphrase" : "") + " and logging in to " + root.authWho + " …"
-                  : "  Logging in to " + root.authWho + (root.authFromKeyring ? " with the saved password …" : " …"))
-            : root.authState === "ok" ? root.icons.check + "  Logged in to " + root.authWho
-            : root.authKey ? root.icons.alert + "  That passphrase does not unlock the key " + root.fileName(root.authKey)
-            : root.icons.alert + "  Login to " + root.authWho + " failed: the password was not accepted"
-          color: root.authState === "rejected" ? Commons.Color.urgent : root.authState === "ok" ? root.fg : root.dim
+          text: run.authState === "checking"
+              ? root.icons.key + (run.authKey
+                  ? "  Unlocking the key " + root.fileName(run.authKey) + (run.authFromKeyring ? " with the saved passphrase" : "") + " and logging in to " + run.authWho + " …"
+                  : "  Logging in to " + run.authWho + (run.authFromKeyring ? " with the saved password …" : " …"))
+            : run.authState === "ok" ? root.icons.check + "  Logged in to " + run.authWho
+            : run.authKey ? root.icons.alert + "  That passphrase does not unlock the key " + root.fileName(run.authKey)
+            : root.icons.alert + "  Login to " + run.authWho + " failed: the password was not accepted"
+          color: run.authState === "rejected" ? Commons.Color.urgent : run.authState === "ok" ? root.fg : root.dim
           font.family: root.ff
           font.pixelSize: Style.font.caption
         }
@@ -1668,8 +1747,6 @@ Panel {
           anchors.fill: parent
           visible: root.tab === "log"
           panel: root
-          itemModel: itemModel
-          logModel: logModel
         }
 
       }
@@ -1694,8 +1771,8 @@ Panel {
           elide: Text.ElideRight
           textFormat: Text.PlainText
           text: root.blockers.length ? root.icons.alert + "  " + root.blockers[0]
-            : root.confirmDestructive ? root.icons.alert + "  This run deletes files. Click again to confirm."
-            : root.running ? (root.current && root.current.dry ? "Dry run · " : "Syncing · ") + root.runDetail("short")
+            : root.confirmDestructive ? root.icons.alert + "  " + root.confirmText
+            : root.view.running ? (root.view.current && root.view.current.dry ? "Dry run · " : "Syncing · ") + root.view.runDetail("short")
             : "Tip: a dry run shows what would change"
           color: root.blockers.length || root.confirmDestructive ? Commons.Color.urgent : root.dim
           font.family: root.ff
@@ -1711,7 +1788,7 @@ Panel {
             text: "Dry run"
             tooltipText: "Show what would change without changing anything"
             bordered: true
-            enabled: !root.busy && root.blockers.length === 0
+            enabled: !root.view.busy && root.blockers.length === 0
             opacity: enabled ? 1 : 0.45
             foreground: root.fg
             fontFamily: root.ff
@@ -1719,15 +1796,15 @@ Panel {
           }
           Button {
             id: runButton
-            text: root.running ? "Show progress" : root.confirmDestructive ? "Confirm run" : "Run"
-            iconText: root.running ? "" : root.icons.play
+            text: root.view.running ? "Show progress" : root.confirmDestructive ? "Confirm run" : "Run"
+            iconText: root.view.running ? "" : root.icons.play
             bordered: true
             active: true
-            enabled: root.running || (!root.busy && root.blockers.length === 0)
+            enabled: root.view.running || (!root.view.busy && root.blockers.length === 0)
             opacity: enabled ? 1 : 0.45
             foreground: root.confirmDestructive ? Commons.Color.urgent : root.fg
             fontFamily: root.ff
-            onClicked: root.running ? (root.tab = "log") : root.startRun(false)
+            onClicked: root.view.running ? (root.tab = "log") : root.startRun(false)
           }
         }
       }
@@ -1735,14 +1812,16 @@ Panel {
   }
 
   // The shell recreates this panel when the shell restarts or a plugin file
-  // changes, which kills a running job. Say so, otherwise the run just stops
-  // without a word and never reaches the history.
+  // changes and removes it along with its monitor, which kills a running job.
+  // Say so, otherwise the run just stops without a word and never reaches the
+  // history.
   Component.onDestruction: {
+    Shared.leave(root)
     if (!runSession.active) return
     runSession.stop()
     if (root.notify)
       Quickshell.execDetached(["notify-send", "-a", root.appName, "-u", "critical", "--",
         (root.current && root.current.dry ? "Dry run stopped" : "Sync stopped"),
-        "The " + root.appName + " widget was reloaded (shell restart or plugin change), so the run was cancelled."])
+        "The " + root.appName + " widget was reloaded or its monitor disconnected (shell restart, plugin change, screen off), so the run was cancelled."])
   }
 }

@@ -19,6 +19,15 @@ Flickable {
   boundsBehavior: Flickable.StopAtBounds
   QQC.ScrollBar.vertical: QQC.ScrollBar { policy: historyPage.contentHeight > historyPage.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff }
 
+  // A long history takes a moment to build and stops the whole shell for it, so
+  // the rows exist from the first look at this tab until the popup closes, and
+  // a run that ends in the background costs nothing.
+  property bool looked: false
+  readonly property bool showing: panel.opened && panel.tab === "history"
+  onShowingChanged: if (showing) looked = true
+  readonly property bool popupOpen: panel.opened
+  onPopupOpenChanged: if (!popupOpen) looked = false
+
   Column {
     id: historyColumn
     width: historyPage.width - Style.spacing.xl
@@ -46,8 +55,7 @@ Flickable {
         onClicked: {
           if (!armed) { armed = true; disarm.restart(); return }
           armed = false
-          panel.history = []
-          panel.saveHistory()
+          panel.changeHistory([])
         }
         Timer { id: disarm; interval: 4000; onTriggered: clearHistory.armed = false }
       }
@@ -65,7 +73,7 @@ Flickable {
     }
 
     Repeater {
-      model: panel.history
+      model: historyPage.looked ? panel.history : []
       BorderSurface {
         id: historyRow
         required property var modelData
@@ -138,7 +146,7 @@ Flickable {
               iconText: panel.icons.play
               bordered: true
               active: panel.confirmRerun === historyRow.modelData.id
-              enabled: historyRow.available && !panel.busy
+              enabled: historyRow.available && !panel.view.busy
               opacity: enabled ? 1 : 0.45
               foreground: panel.fg
               fontFamily: panel.ff

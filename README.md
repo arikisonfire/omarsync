@@ -31,9 +31,10 @@ of a terminal, and shows you the command it is about to run.
   delete.
 - **How careful:** Quick compares size and date, Thorough compares checksums.
 - **Safety and what to leave out:** keep a safety copy (replaced and deleted files
-  are moved to `.rsync-backup/<date>` first), skip caches and trash, skip system
-  junk files. Skipped junk goes from the destination too, so Mirror really empties
-  a folder the source no longer has; caches and trash there are yours and stay.
+  are moved to `.rsync-backup/<date and time>` first, one folder per run), skip
+  caches and trash, skip system junk files. Skipped junk goes from the destination
+  too, so Mirror really empties a folder the source no longer has; caches and trash
+  there are yours and stay.
 - **Connection** (server jobs): slow connection, resume interrupted files, and a
   speed limit. A local job shows them only while one is on, so a loaded profile
   hides nothing.
@@ -108,7 +109,8 @@ omarchy-shell io.github.arikisonfire.rsync.jobs show log    # job | options | fi
 The run shows up in the bar icon, the log and the history like any other run.
 Before it starts, the drive list is read again. If the disk is not plugged in or a
 safety check fails, nothing runs and a notification says why (unless
-notifications are turned off in the settings).
+notifications are turned off in the settings). Only one run at a time: while one is
+on, the command says so and starts nothing.
 
 > The command itself counts as the confirmation, so a profile that deletes (Mirror,
 > Move) runs **without the second click**. Try it with `dryRun` first.
@@ -128,6 +130,9 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
 
 - A path on a removable drive is stored as the drive's **UUID plus a relative
   path**, so the job still works when the drive turns up at another mount point.
+- **An empty source empties nothing.** A folder in `/mnt` whose drive isn't mounted
+  is just an empty folder, and a Mirror from it would delete the whole backup. Such
+  a run is refused; a dry run still shows what it would do.
 - A missing drive is said so in red, and the run buttons stay disabled instead of
   quietly syncing into an empty folder.
 - Source and destination fields offer recent locations, connected drives and the
@@ -167,19 +172,23 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
   a symlink can't smuggle the job into your home folder. Every mount point is
   checked too: a drive mounted inside the destination is never emptied along with
   it.
+- Source and destination can't be the same folder, however the path is written, and a
+  deleting run is refused when one lies inside the other in a way that would destroy
+  files.
 - Drives are remembered by their filesystem UUID, which can be cloned, so the
   drive's serial, size and file system are remembered with it. A drive that
   carries the UUID but not that identity is reported instead of quietly becoming
   the job's destination.
-- With *Safe file names*, the pass that clears renamed left-overs off the
-  destination walks it through directory file descriptors opened with
-  `O_NOFOLLOW` — the destination itself included: its path is resolved before
-  the job starts, opened again one component at a time without following a
-  single link, and checked to still be the same folder it was. A destination
-  swapped in the meantime and a symlinked folder inside it are reported and
-  skipped instead of followed, a drive that appeared inside the destination is
-  left alone, what your filters exclude is kept, and every removed entry counts
-  against `--max-delete` — exactly as rsync's own `--delete` treats them.
+- With *Safe file names*, rsync can't judge the renamed files on the destination, so
+  it is asked about them under their real names: a dry run in a temporary folder
+  says which of them its `--delete` would remove, with all of your filters. What
+  your filters keep stays, a safety copy is made where the job wants one, and
+  everything counts against `--max-delete`. If part of the source can't be read,
+  nothing is deleted at all, as rsync itself does it.
+- Those deletions are reached through directory file descriptors opened with
+  `O_NOFOLLOW`, from `/` down to the destination and below it. A destination swapped
+  in the meantime and a symlinked folder inside it are reported and skipped instead
+  of followed, and a drive that appeared inside the destination is left alone.
 - A deleting run needs a **second click** on *Confirm run* within four seconds.
   Editing the job cancels it.
 - **Dry run** is always one click away and changes nothing.
@@ -195,6 +204,13 @@ and unchanged files are still skipped on the next run. Easy mode turns this on a
 off for you; FAT32 destinations also get `--modify-window=1`, otherwise its 2-second
 time stamps make every run copy everything again.
 
+Two names such a drive can't tell apart (`a:b` next to `a：b`, `IMG_1.JPG` next to
+`img_1.jpg`) are not written over each other: one is copied, the other is named in
+the log, and the run reads *partly finished*. Every renamed file or folder takes an
+rsync run of its own, so a thousand of them add about a minute. Options that change
+where files go (`--relative`, `--files-from`, `--link-dest` and its relatives, batch
+files) are refused in combination with safe file names.
+
 ### History and log
 
 | History | Dry run |
@@ -208,6 +224,9 @@ time stamps make every run copy everything again.
   `pass…=`, `scheme://user:pw@`).
 - The log shows rsync's itemized changes live, filtered by New, Updated, Deleted,
   Attributes and Messages, with the current rate, the elapsed time and a Stop button.
+- **Several monitors:** every bar shows the same run, history and profiles, and *Stop*
+  works from each of them. A run belongs to the bar it was started from: if that
+  monitor is disconnected, the run is cancelled and a notification says so.
 - rsync exits 0 over a folder it could not remove because the filters keep
   something inside it. Those folders are **counted and named**, the run reads
   *partly finished* instead of a plain success, and the log says which filter
@@ -246,26 +265,31 @@ popup is closed. To start profiles from a keybinding or a timer, see
 
 ## How it was tested
 
-Built and used on an Apple MacBook Air M2 running Omarchy 4.0.3 on Asahi Linux
-(aarch64), with rsync 3.5.0 and OpenSSH 10.5p1.
+Built and used on an Apple MacBook Air M2 (aarch64), currently with Omarchy 4.6.2,
+rsync 3.5.2 and OpenSSH 10.6p2.
 
 | Scenario | What was covered |
 | --- | --- |
 | Folder → folder on the laptop | Copy and Mirror, dry runs, filters, the delete guards |
 | Laptop → USB hard disk (WD 2 TB, **exFAT**) | Mirror with `--delete`, safety copy, safe file names, drive recognised by UUID, unplugging and plugging back in |
 | Linux server (StartOS) over SSH → the same USB disk | Password login answered in the popup, password remembered in the keyring, `Set up key login`, and a key with a passphrase kept in the keyring |
-| exFAT image on a loop device | Edge cases of safe file names: look-alike collisions, names differing only in case, names that would become `.` or `..`, deletions with `--max-delete`, a symlinked folder on the destination |
+| exFAT and FAT32 images on a loop device | Edge cases of safe file names: look-alike collisions, names differing only in case, names that would become `.` or `..`, deletions with `--max-delete`, a symlinked folder on the destination |
+| Random folders and options, over 5,000 jobs, a third of them on exFAT and FAT32 | Safe file names against plain rsync: same files, same deletions, same list of changes |
+| The Omarchy shell in a private session | Two monitors, a locked keyring, wrong and saved passwords, key setup with a real `sshd`, unreadable settings files, a monitor unplugged during a run |
+
+The USB disk and the server were last used with 1.0.5. Safe file names were
+rewritten for 1.0.6, and that version ran on the images and in the private session.
 
 Automated tests, no shell needed:
 
 ```sh
-node test-options.js   # 24 tests: option catalog, argv, safety guards, parsing, presets
-node test-easy.js      #  7 tests: Easy mode questions, answers and summary
-python3 test-safenames.py   # 19 tests: safe file names against a real rsync
+node test-options.js        # 32 tests: option catalog, argv, safety guards, parsing, presets
+node test-easy.js           #  9 tests: Easy mode questions, answers and summary
+python3 test-safenames.py   # 56 tests: safe file names against a real rsync
 ```
 
 **Not tested yet**, so reports are welcome: laptop-to-laptop over SSH, uploading to
-a server, NTFS and FAT32 drives, rsync daemon (`rsync://`) targets, and x86_64
+a server, NTFS drives, rsync daemon (`rsync://`) targets, and x86_64
 machines (nothing in the plugin is architecture specific).
 
 ## Requirements
@@ -292,9 +316,15 @@ The icon appears in the right section of the bar.
 
 ## Update
 
+Do this while no sync is running, because the update stops a running one.
+
 ```sh
 omarchy plugin update io.github.arikisonfire.rsync
+omarchy restart shell
 ```
+
+The restart loads the new version. Without it, the running shell keeps the old one
+until your next login.
 
 ## Remove
 
@@ -329,10 +359,12 @@ In the Omarchy bar settings:
 | SSH questions while a run is going on | FIFOs in a `0700` directory under `$XDG_RUNTIME_DIR` |
 
 Both files are kept in `0700` directories and set to `0600`, because paths, host
-names and profiles are private. Secrets travel over stdin and those FIFOs only,
-never in a command line, an environment variable or a log. The control messages
-between ssh and the popup carry a random token that is never exported, so no remote
-host can fake a question.
+names and profiles are private. One that can't be read is never written over: it is
+kept as `<name>.unreadable-<time>`, and a notification says so.
+
+Secrets travel over stdin and those FIFOs only, never in a command line, an
+environment variable or a log. The control messages between ssh and the popup carry a
+random token that is never exported, so no remote host can fake a question.
 
 Command lines and jobs in the **history** are redacted, but a job you save as a
 profile is stored as you typed it. If you put a password into Extra arguments, it

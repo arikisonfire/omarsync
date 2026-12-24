@@ -10,29 +10,43 @@ usage: safenames.py to|from rsync [OPTIONS...] -- SRC DST
 The mapping is fixed, so the next run finds the renamed files under the same
 names and rsync's normal size/time check skips unchanged ones.
 
-How a run works:
-  1. rsync lists SRC with the job's filters (so excluded files stay excluded).
-  2. The job's own rsync runs with every unsafe name excluded and every renamed
-     name protected from --delete, except in a folder rsync removes because
-     the source no longer has it: that one goes with everything in it.
-  3. Each unsafe entry runs as its own rsync pass to its renamed path
-     (directories recursively, again without their unsafe children).
-  4. With deleting on, renamed entries on DST whose source is gone are removed.
-     That pass walks DST through directory file descriptors opened with
-     O_NOFOLLOW, DST itself included: its path is resolved once before the job
-     runs, opened again from "/" without following a single link and checked to
-     be the same folder. So it never enters a symlink below DST, never lands in
-     another tree when DST itself is swapped, and it leaves alone what the job's
-     filters exclude, the way rsync's own --delete does.
+The result is meant to be the one rsync would leave behind if DST could store
+the names of SRC. rsync knows nothing of the renaming, so the questions it would
+answer wrongly are put to it in a form it understands:
+
+  1. rsync lists SRC with the job's filters. What it lists is copied and nothing
+     else: the passes of step 4 are given these names, not the filters.
+  2. With deleting on, DST is searched for entries rsync would overlook or
+     misjudge because they have another name there. Whether one may go is decided
+     by rsync as well: they are laid out in a temporary folder, as empty files
+     under their real names, and a dry run of --delete says which of them it
+     would remove. So whatever the filters exclude or protect stays on DST.
+  3. The job's own rsync runs with every unsafe name left out and every renamed
+     name protected from --delete.
+  4. Each unsafe entry gets an rsync pass of its own to its renamed path, a
+     folder together with everything in it that keeps its name.
+
+What step 2 found is deleted before step 3 (rsync, too, deletes before it copies
+unless told otherwise), with --delete-after and --delete-delay after step 4.
+Those deletions are the only ones this file makes itself. It reaches them through
+folder descriptors, DST included, that are opened from "/" down without following
+a single symlink, and never enters a drive mounted inside DST. If anything about
+an entry is unclear, it stays and the run says so.
+
 Output keeps rsync's format, with paths as in SRC, so the plugin can parse it.
 Exit code: the most serious rsync exit code of all passes.
 """
 import errno
 import os
 import re
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
+
+# ---- names
 
 UNSAFE = ':?<>"*|\\'
 LOOKALIKE = "：？＜＞＂＊｜＼"
@@ -42,23 +56,7 @@ TO_UNIX = {ord(b): a for a, b in zip(UNSAFE, LOOKALIKE)}
 TO_UNIX.update({0x2400 + c: chr(c) for c in range(1, 32)})
 TRAIL_SAFE = {".": "．", " ": "␠"}   # trailing dots are dropped by FAT/exFAT
 TRAIL_UNIX = {v: k for k, v in TRAIL_SAFE.items()}
-
-DELETE_RE = re.compile(r"^--(del|delete|delete-(before|during|delay|after|excluded))(=|$)")
-FILTER_RE = re.compile(r"^(--(exclude|include|filter|exclude-from|include-from|cvs-exclude|from0|one-file-system|"
-                       r"recursive|no-recursive|no-r|archive|dirs)(=|$)|-[FCxrad]+$)")
-LIST_RE = re.compile(rb"^(\S)\S{9}\s+[\d,.]+\s+\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (.*)$")
-ITEM_RE = re.compile(rb"^([<>ch.*][fdLDS]\S{9} )(.*)$")
-DELETING_RE = re.compile(rb"^(\*deleting\s+)(.*)$")
-MAX_DELETE_RE = re.compile(r"^--max-delete=(\d+)$")
-# Filter rules that can only hide or exclude. Every other rule (P/protect,
-# merge, dir-merge) can protect files on the receiver from rsync's --delete;
-# step 4 cannot read rsync's rules, so it then deletes nothing at all.
-PLAIN_FILTER_RE = re.compile(r"^--filter=\s*(exclude|include|hide|show|risk|clear|[-+HSR!])[a-zA-Z,/!]*(\s|$)")
-SHORT_CLUSTER_RE = re.compile(r"^-[A-Za-z0-9@]+$")
-SHORT_WITH_VALUE = "eBfTM@"      # -e CMD, -B SIZE, -f RULE, -T DIR, -M OPT, -@ NUM
-SEVERITY_OK = (0, 23, 24, 25)
-
-deleted = 0      # deletions so far, rsync's own ones included, for --max-delete
+RENAMED_CHARS = frozenset(map(chr, TO_UNIX)) | frozenset(TRAIL_UNIX)
 
 
 def _trail(name, table):
@@ -74,20 +72,42 @@ def to_unix(name):
     return _trail(name, TRAIL_UNIX).translate(TO_UNIX)
 
 
-def rules(direction):
-    """(exclude, protect) rsync arguments for one direction.
+def fold(name):
+    """`name` the way a drive that ignores case compares it: letter by letter,
+    so "ß" stays what it is and doesn't become "SS"."""
+    if name.isascii():
+        return name.upper()
+    return "".join(big if len(big) == 1 else c for c, big in ((c, c.upper()) for c in name))
 
-    Both are perishable ("p"): rsync ignores them inside a folder it deletes
-    because the source no longer has it. The protection is for renamed files
-    whose source still exists under its real name, and step 4 only clears the
-    others in folders the source still has. In a folder that left the source
-    as a whole the renamed files stayed, so did every folder above them, and
-    rsync reported "cannot delete non-empty directory" on every run. The job's
-    own filters are left as they are: what they exclude keeps its folder."""
-    ascii_patterns = ["*[%s]*" % c for c in UNSAFE] + ["*[\x01-\x1f]*", "*.", "* "]
-    look_patterns = ["*%s*" % c for c in LOOKALIKE] + ["*%s*" % chr(0x2400 + c) for c in range(1, 32)] + ["*．", "*␠"]
-    unsafe, renamed = (ascii_patterns, look_patterns) if direction == "to" else (look_patterns, ascii_patterns)
-    return ["--filter=-p " + p for p in unsafe], ["--filter=Pp " + p for p in renamed]
+
+def name_patterns(direction):
+    """(unsafe, renamed): rsync patterns for the names that need renaming in
+    this direction, and for those that look as if they had been renamed."""
+    ascii_patterns = ["*[%s]*" % c for c in UNSAFE if c != "\\"] + ["*\\\\*", "*[\x01-\x1f]*", "*.", "* "]
+    look_patterns = ["*%s*" % chr(c) for c in TO_UNIX] + ["*%s" % c for c in TRAIL_UNIX]
+    return (ascii_patterns, look_patterns) if direction == "to" else (look_patterns, ascii_patterns)
+
+
+def escape(text):
+    return re.sub(r"([\\*?\[])", r"\\\1", text)
+
+
+def literal(path):
+    """`path` as an rsync pattern that matches this one path below the top of
+    the transfer. A pattern without wildcards is compared as it is, in one with
+    wildcards a backslash takes the meaning from the next character."""
+    return "/" + (escape(path) if re.search(r"[*?\[]", path) else path)
+
+
+# ---- output
+
+LIST_RE = re.compile(rb"^(\S)\S{9}\s+[\d,.]+\s+\S+ \d\d:\d\d:\d\d (.*)$")
+ITEM_RE = re.compile(rb"^([<>ch.*][fdLDS]\S{9} )(.*)$")
+DELETING_RE = re.compile(rb"^(\*deleting\s+)(.*)$")
+PINNED_RE = re.compile(rb"^(cannot delete non-empty directory: )(.*)$")
+CREATED_RE = re.compile(rb"^created ([\d.,]+ )?director(y|ies) ")
+IO_ERROR_LINE = b"IO error encountered -- skipping file deletion"
+NEW = {"-": b">f+++++++++ ", "l": b"cL+++++++++ ", "p": b"cS+++++++++ ", "s": b"cS+++++++++ ", "b": b"cD+++++++++ ", "c": b"cD+++++++++ "}
 
 
 def out(line):
@@ -95,559 +115,1436 @@ def out(line):
     sys.stdout.buffer.flush()
 
 
+def shown(path):
+    """A path the way rsync prints it: control characters as \\#ooo, so that a
+    line break in a file name can't pass for a line of output."""
+    return re.sub(rb"[\x01-\x08\x0a-\x1f]|\\(?=#[0-9]{3})", lambda m: b"\\#%03o" % m.group()[0], os.fsencode(path))
+
+
+def unescape(raw):
+    return re.sub(rb"\\#([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), raw)
+
+
 def note(text):
+    text = re.sub(r"[\x00-\x1f\x7f]", lambda m: "\\#%03o" % ord(m.group()), text)
     sys.stderr.write("safe names: %s\n" % text)
     sys.stderr.flush()
 
 
-def fs(b):
-    return os.fsdecode(b)
+def reason(err):
+    return getattr(err, "strerror", None) or str(err)
 
 
-def unescape(raw):
-    # rsync prints unprintable bytes as \#ooo
-    return re.sub(rb"\\#([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), raw)
+# ---- the job's options
+
+# Options with a value, which may also be the next argument ("--exclude X")
+VALUED = frozenset("""
+    address backup-dir block-size bwlimit cc checksum-choice checksum-seed chmod chown compare-dest compress-choice
+    compress-level compress-threads config confine-root contimeout copy-as copy-dest debug dparam early-input exclude
+    exclude-from files-from filter groupmap iconv include include-from info link-dest log-file log-file-format log-format
+    max-alloc max-delete max-size min-size modify-window nice only-write-batch out-format outbuf partial-dir password-file
+    port protocol read-batch remote-option rsh rsync-path skip-compress sockopts stderr stop-after stop-at suffix temp-dir
+    time-limit timeout usermap write-batch zc zl zt""".split())
+LETTERS = {"0": "from0", "@": "modify-window", "B": "block-size", "C": "cvs-exclude", "K": "keep-dirlinks", "L": "copy-links",
+           "M": "remote-option", "O": "omit-dir-times", "R": "relative", "T": "temp-dir", "a": "archive", "b": "backup",
+           "d": "dirs", "e": "rsh", "f": "filter", "k": "copy-dirlinks", "l": "links", "m": "prune-empty-dirs", "n": "dry-run",
+           "q": "quiet", "r": "recursive", "t": "times", "u": "update", "x": "one-file-system"}
+FILTERS = frozenset(["filter", "exclude", "include", "exclude-from", "include-from", "F"])
+MOVES = frozenset(["remove-source-files", "remove-sent-files"])
+DELETES = frozenset(["del", "delete", "delete-before", "delete-during", "delete-delay", "delete-after", "delete-excluded"])
+# These change where a file goes, what is compared with it or what is written at
+# all, in ways the passes of step 4 can't follow.
+UNSUPPORTED = frozenset("""relative files-from compare-dest copy-dest link-dest read-batch write-batch only-write-batch
+    list-only iconv daemon server sender""".split())
+# Settled by the listing of step 1 or done by this file; a pass must not decide
+# about them again from its own point of view.
+NOT_IN_A_PASS = FILTERS | DELETES | frozenset("""recursive inc-recursive i-r dirs old-dirs old-d implied-dirs i-d
+    prune-empty-dirs one-file-system cvs-exclude from0 safe-links copy-unsafe-links max-delete force ignore-errors
+    delete-missing-args ignore-missing-args mkpath stats""".split())
+
+CLEAR_RE = re.compile(r"(clear|!),?$")
+PER_DIR_RE = re.compile(r"dir-merge|:")
+MERGE_RE = re.compile(r"(?:merge(?:,([^ _]*))?|\.,?([^ _]*))(?:[ _](.*))?$", re.S)
 
 
-def run(argv, prefix=None, rename=None):
-    """Runs rsync, passing its output through; itemized paths get `prefix`
-    (a directory pass) or become `rename` (a single file pass). Deletions rsync
-    reports are counted, so step 4 can carry on where --max-delete left off."""
-    global deleted
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE)
-    buf = b""
-    while True:
-        chunk = proc.stdout.read1(65536)
-        if not chunk:
-            break
-        buf += chunk
-        while True:
-            m = re.search(rb"[\r\n]", buf)
-            if not m:
-                break
-            line, sep, buf = buf[:m.start()], buf[m.start():m.end()], buf[m.end():]
-            if DELETING_RE.match(line):
-                deleted += 1
-            out(rewrite(line, prefix, rename) + sep)
-    if buf:
-        if DELETING_RE.match(buf):
-            deleted += 1
-        out(rewrite(buf, prefix, rename))
-    return proc.wait()
+class Refused(Exception):
+    """The job asks for something safe names can't do right. Raised before
+    anything is written."""
 
 
-def rewrite(line, prefix, rename):
-    if prefix is None and rename is None:
-        return line
-    m = ITEM_RE.match(line) or DELETING_RE.match(line)
-    if not m:
-        return line
-    path = m.group(2)
-    if rename is not None:
-        path = rename
-    elif path in (b"./", b"."):
-        path = prefix + b"/"
-    else:
-        path = prefix + b"/" + path
-    return m.group(1) + path
+def about(name):
+    """The option a name is about: "no-r", "no-recursive" and "recursive" are
+    all about "recursive"."""
+    bare = name[3:] if name.startswith("no-") else name
+    return LETTERS.get(bare, bare)
 
 
-def real_opts(opts):
-    """The options themselves, without the values of -e, -B, -f, -T, -M, -@."""
-    value_next = False
-    for o in opts:
-        if value_next:
-            value_next = False
-            continue
-        yield o
-        if SHORT_CLUSTER_RE.match(o):
-            for i, c in enumerate(o[1:], 1):
-                if c in SHORT_WITH_VALUE:
-                    value_next = i == len(o) - 1    # "-e" "ssh": the value is the next argument
-                    break
+def spell(options):
+    return [("-" if len(name) == 1 else "--") + name + ("" if value is None else "=" + value) for name, value in options]
 
 
-def short_flags(opts):
-    """Every letter of every cluster of short options (-vn -> "v", "n")."""
-    for o in real_opts(opts):
-        if not SHORT_CLUSTER_RE.match(o):
-            continue
-        for c in o[1:]:
-            yield c
-            if c in SHORT_WITH_VALUE:
-                break                              # "-essh": the rest is the value
-
-
-def is_dry_run(opts):
-    """--dry-run, or -n anywhere in a cluster of short options (-vn, -an):
-    step 4 deletes on its own, so it must not miss a dry run rsync obeys."""
-    return "--dry-run" in real_opts(opts) or "n" in short_flags(opts)
-
-
-def has_protect_rules(opts):
-    """Whether a rule that protects files on the receiver may be in play.
-    Rules can also come from a file (merge, dir-merge, -F), which is why every
-    rule that is not plainly an exclude or include counts."""
-    if "f" in short_flags(opts) or "F" in short_flags(opts):
-        return True
-    return any(o == "--filter" or (o.startswith("--filter=") and not PLAIN_FILTER_RE.match(o))
-               for o in real_opts(opts))
-
-
-def worst(codes):
-    bad = [c for c in codes if c not in SEVERITY_OK]
-    if bad:
-        return bad[0]
-    for c in (23, 24, 25):
-        if c in codes:
-            return c
-    return 0
-
-
-def main():
-    global deleted
-    if len(sys.argv) < 4 or sys.argv[1] not in ("to", "from") or "--" not in sys.argv:
-        note("usage: safenames.py to|from rsync [OPTIONS...] -- SRC DST")
-        return 1
-    direction = sys.argv[1]
-    rsync = sys.argv[2:]
-    sep = rsync.index("--")
-    opts, paths = rsync[1:sep], rsync[sep + 1:]
-    if len(paths) != 2:
-        note("needs exactly one source and one destination")
-        return 1
-    src, dst = paths
-    rename = to_safe if direction == "to" else to_unix
-    unrename = to_unix if direction == "to" else to_safe
-    dry = is_dry_run(opts)
-    deleting = any(DELETE_RE.match(o) for o in opts)
-    max_delete = next((int(m.group(1)) for m in map(MAX_DELETE_RE.match, opts) if m), None)
-    exclude, protect = rules(direction)
-
-    # 1. what the job transfers, with its own filters
-    listing = subprocess.run([rsync[0], "--list-only", "-8"] + [o for o in opts if FILTER_RE.match(o)] + ["--", src],
-                             stdout=subprocess.PIPE)
-    if listing.returncode not in SEVERITY_OK:
-        note("could not list the source (rsync exit %d)" % listing.returncode)
-        return listing.returncode
-    entries = []                                   # (rel path, is dir), parents first
-    for raw in listing.stdout.split(b"\n"):
-        m = LIST_RE.match(raw)
-        if not m:
-            continue
-        kind, rel = m.group(1), unescape(m.group(2))
-        if kind == b"l":
-            rel = rel.split(b" -> ", 1)[0]
-        rel = fs(rel)
-        if rel != ".":
-            entries.append((rel, kind == b"d"))
-    src_base = src if src.endswith("/") else (os.path.dirname(src.rstrip("/")) or ".")
-    dst_base = dst
-    # The folder this run was confirmed for, read before rsync writes anything:
-    # its path with no symlink left in it, and which folder that is. Every pass
-    # that walks DST itself opens it again from "/" (_open_accepted below).
-    accepted = _accepted_dst(dst_base)
-
-    def mapped(rel):
-        return "/".join(rename(p) for p in rel.split("/"))
-
-    def unmapped(rel):
-        return "/".join(unrename(p) for p in rel.split("/"))
-
-    # names that would land on the same file
-    by_dir = {}
-    for rel, _ in entries:
-        parent, name = os.path.split(rel)
-        by_dir.setdefault(parent, []).append(name)
-    collisions = set()
-    for parent, names in by_dir.items():
-        seen, folded = {}, {}
-        for name in names:
-            target = rename(name)
-            if target in seen and seen[target] != name:
-                note("“%s” and “%s” in “%s” get the same name: “%s” is skipped, rename one of them"
-                     % (seen[target], name, parent or ".", name if name != target else seen[target]))
-                collisions.add(os.path.join(parent, name if name != target else seen[target]))
-            seen.setdefault(target, name)
-            low = target.casefold()
-            if direction == "to" and low in folded and folded[low] != target:
-                note("“%s” and “%s” in “%s” differ only in case: on FAT/exFAT one overwrites the other"
-                     % (folded[low], target, parent or "."))
-            folded.setdefault(low, target)
-
-    # Copied back, "．" and "．．" become "." and "..": the pass for such an
-    # entry would write into, and with --delete empty, the destination itself
-    # or the folder above it. A drive can hold such names, so they are skipped.
-    refused = False
-    for rel, _ in entries:
-        if any(p in (".", "..") for p in mapped(rel).split("/")) \
-                and not any(rel == c or rel.startswith(c + "/") for c in collisions):
-            note("“%s” would become “%s”, which leads out of its folder: skipped" % (rel, mapped(rel)))
-            collisions.add(rel)
-            refused = True
-
-    def unsafe(rel):
-        return rename(os.path.basename(rel)) != os.path.basename(rel)
-
-    def skipped(rel):
-        return rel in collisions or any(rel.startswith(c + "/") for c in collisions)
-
-    codes = [23] if refused else []
-    # 2. the job itself, unsafe names left out, renamed ones protected
-    code = run([rsync[0]] + exclude + protect + opts + ["--", src, dst])
-    codes.append(code)
-    if code not in SEVERITY_OK:
-        return code
-
-    sub_opts = [o for o in opts if o not in ("--stats", "--info=progress2")]
-    file_opts = [o for o in sub_opts if not DELETE_RE.match(o)]
-    entry_dirs = {rel for rel, is_dir in entries if is_dir}
-
-    # 3. one pass per unsafe entry
-    for rel, is_dir in entries:
-        if not unsafe(rel) or skipped(rel):
-            continue
-        source = os.path.join(src_base, rel)
-        target = os.path.join(dst_base, mapped(rel))
-        shown = os.fsencode(rel)
-        if dry and not os.path.isdir(os.path.dirname(target)):
-            # the parent only exists after a real run: report what would happen
-            out((b"cd+++++++++ " + shown + b"/\n") if is_dir else (b">f+++++++++ " + shown + b"\n"))
-            if is_dir:
-                for inner, inner_dir in entries:
-                    if inner.startswith(rel + "/") and not any(unsafe(p) for p in _parents_below(inner, rel)):
-                        out((b"cd+++++++++ " if inner_dir else b">f+++++++++ ") + os.fsencode(inner) + (b"/\n" if inner_dir else b"\n"))
-            continue
-        if is_dir:
-            code = run([rsync[0]] + exclude + protect + sub_opts + ["--", source + "/", target + "/"], prefix=shown)
-        else:
-            code = run([rsync[0]] + file_opts + ["--", source, target], rename=shown)
-        codes.append(code)
-        if code not in SEVERITY_OK:
-            return worst(codes)
-
-    touched = set()          # dst dirs whose times need restoring
-
-    # Passes 3 and 4 changed directories after pass 2 set their times: put the
-    # source times back, deepest first, or the next run "updates" them again.
-    keep_times = any(o in ("--archive", "--times") or re.match(r"^-[a-zA-Z]*[at]", o) for o in opts) \
-        and not any(o in ("--no-times", "--no-t", "--omit-dir-times") or re.match(r"^-[a-zA-Z]*O", o) for o in opts)
-
-    # Step 4 and the times below are the only passes that walk DST themselves
-    # instead of leaving it to rsync, so they open DST and every folder under it
-    # with O_NOFOLLOW (_walk_down), and DST has to be the folder this run
-    # started in. rsync replaces a symlinked directory on the receiver with a
-    # real one; following one here, or letting the destination path be swapped
-    # for one, would delete or touch files outside the destination the run was
-    # confirmed for.
-    base_fd = None
-    mounts = set()
-    if deleting or (keep_times and not dry):
-        mounts = _mount_points()                 # read once, not per folder
-        base_fd, why = _open_accepted(accepted)
-        if base_fd is None and why.errno != errno.ENOENT:
-            # ENOENT: a dry run, a remote destination, or one rsync never made
-            if why.errno in (errno.ELOOP, errno.ENOTDIR, errno.ESTALE):
-                note("the destination “%s” is not the folder this run started in any more: renamed "
-                     "leftovers there are kept and folder times stay as rsync left them" % dst)
-            else:
-                note("cannot open the destination “%s” (%s): renamed leftovers there are kept "
-                     "and folder times stay as rsync left them" % (dst, why.strerror or why))
-            codes.append(23)
-
-    # 4. renamed entries whose source is gone
-    limit_hit = False
-    listed = None            # dst paths the job's filters still show, None: all
-    if deleting and base_fd is not None and has_protect_rules(opts):
-        note("the job has filter rules that can protect files on the destination: "
-             "renamed leftovers there are kept")
-        codes.append(23)
-        deleting = False
-    if deleting and base_fd is not None and "--delete-excluded" not in real_opts(opts):
-        # rsync keeps what the filters exclude ("files that are excluded from
-        # the transfer are also excluded from being deleted"), so DST is listed
-        # the way SRC was in step 1: a name missing from that listing is
-        # excluded and has to survive this pass.
-        # The path of the descriptor itself, not the one the job was given:
-        # the listing has to describe the folder this pass really opens. rsync
-        # prints the names below a path that ends in a slash and below the
-        # parent of one that does not, and the paths here are built both ways.
-        base_path = _fd_path(base_fd) or dst
-        root = base_path.rstrip("/") + "/" if src.endswith("/") \
-            else os.path.join(base_path, mapped(os.path.basename(src.rstrip("/"))))
-        if not os.path.lexists(root):
-            listed = set()                       # nothing has been written there yet
-        else:
-            # -r last, so it wins over the job's own recursion flags: step 4
-            # reaches every folder in `entry_dirs`, and a name it can reach but
-            # the listing did not show would look excluded and survive.
-            shown = subprocess.run([rsync[0], "--list-only", "-8"] + [o for o in opts if FILTER_RE.match(o)]
-                                   + ["-r", "--", root], stdout=subprocess.PIPE)
-            if shown.returncode != 0:
-                note("could not list the destination (rsync exit %d): renamed leftovers are kept"
-                     % shown.returncode)
-                codes.append(23)
-                deleting = False
-            else:
-                listed = set()
-                for raw in shown.stdout.split(b"\n"):
-                    m = LIST_RE.match(raw)
-                    if not m:
-                        continue
-                    kind, there = m.group(1), unescape(m.group(2))
-                    if kind == b"l":
-                        there = there.split(b" -> ", 1)[0]
-                    listed.add(fs(there))
-    # rsync deletes "only for the directories that are being synchronized":
-    # without recursion that is the transfer root alone, so neither may this.
-    recursive = any(o in ("--recursive", "--archive") or re.match(r"^-[a-zA-Z]*[ra]", o) for o in real_opts(opts)) \
-        and not any(o in ("--no-recursive", "--no-r") for o in real_opts(opts))
-
-    if deleting and base_fd is not None:
-        dirs = [""] + (sorted(entry_dirs) if recursive else [])
-        for rel in dirs:
-            if limit_hit:
-                break
-            if rel and any(unsafe(p) and p in collisions for p in _prefixes(rel)):
-                continue
-            if not src.endswith("/") and rel == "":
-                continue        # DST itself holds more than this job's folder
-            here = os.path.join(dst_base, mapped(rel)) if rel else dst_base
-            here_fd, why = _walk_down(base_fd, mapped(rel) if rel else "", mounts)
-            if here_fd is None:
-                if why.errno in (errno.ELOOP, errno.ENOTDIR):
-                    note("“%s” is not a real folder on the destination: renamed leftovers in it are kept" % here)
-                    codes.append(23)
-                elif why.errno == errno.EBUSY:
-                    # the same rule the plugin applies before the run starts
-                    note("a drive is mounted inside “%s”: renamed leftovers there are kept" % here)
-                    codes.append(23)
-                elif why.errno != errno.ENOENT:
-                    note("cannot open “%s” on the destination (%s): renamed leftovers in it are kept"
-                         % (here, why.strerror or why))
-                    codes.append(23)
-                continue
-            try:
-                names = os.listdir(here_fd)
-            except OSError as err:
-                os.close(here_fd)
-                note("cannot read “%s” on the destination (%s): renamed leftovers in it are kept"
-                     % (here, err.strerror or err))
-                codes.append(23)
-                continue
-            def report(shown, shown_dir, rel=rel):
-                """rsync prints one line per deleted entry, deepest first, and
-                counts each of them against --max-delete. `rel` is bound here,
-                so the folder of this round is the one the paths are built on."""
-                global deleted
-                if max_delete is not None and deleted >= max_delete:
-                    raise _DeleteLimit()
-                deleted += 1
-                touched.add(rel)
-                out(b"*deleting   " + os.fsencode(os.path.join(rel, unmapped(shown)))
-                    + (b"/" if shown_dir else b"") + b"\n")
-
-            try:
-                expected = {rename(n) for n in by_dir.get(rel, [])}
-                for name in sorted(names):
-                    original = unrename(name)
-                    if original == name or name in expected:
-                        continue
-                    if listed is not None and os.path.join(mapped(rel), name) not in listed:
-                        continue    # the filters exclude it, so rsync would keep it too
-                    if os.path.lexists(os.path.join(src_base, rel, original)):
-                        continue    # excluded from the job, not deleted (like rsync)
-                    try:
-                        is_dir = stat.S_ISDIR(os.lstat(name, dir_fd=here_fd).st_mode)
-                    except OSError:
-                        continue    # gone since the listing
-                    try:
-                        if is_dir:
-                            _remove_at(here_fd, name, report, dry)
-                        else:
-                            report(name, False)
-                            if not dry:
-                                os.unlink(name, dir_fd=here_fd)
-                    except _DeleteLimit:
-                        # rsync stops deleting at --max-delete and exits 25; its
-                        # own deletions from step 2 already count in `deleted`.
-                        note("--max-delete=%d reached: renamed leftovers on the destination are kept" % max_delete)
-                        codes.append(25)
-                        limit_hit = True
-                        break
-                    except (OSError, RecursionError) as err:
-                        note("cannot delete %s: %s" % (os.path.join(here, name), getattr(err, "strerror", None) or err))
-                        codes.append(23)
-            finally:
-                os.close(here_fd)
-
-    if keep_times and not dry and base_fd is not None:
-        for rel, _ in entries:
-            if unsafe(rel) and not skipped(rel):
-                parent = os.path.dirname(rel)
-                while True:
-                    touched.add(parent)
-                    if not parent:
-                        break
-                    parent = os.path.dirname(parent)
-        for rel in sorted(touched, key=lambda r: -r.count("/") - (1 if r else 0)):
-            if rel == "" and not src.endswith("/"):
-                continue
-            try:
-                st = os.stat(os.path.join(src_base, rel) if rel else src)
-            except OSError:
-                continue
-            if not rel:
-                try:
-                    os.utime(base_fd, ns=(st.st_atime_ns, st.st_mtime_ns))
-                except OSError:
-                    pass
-                continue
-            parent, name = os.path.split(mapped(rel))
-            parent_fd, _why = _walk_down(base_fd, parent, mounts)
-            if parent_fd is None:
-                continue
-            try:
-                os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=parent_fd, follow_symlinks=False)
-            except OSError:
-                pass
-            finally:
-                os.close(parent_fd)
-
-    if base_fd is not None:
-        os.close(base_fd)
-    return worst(codes)
-
-
-def _prefixes(rel):
-    parts = rel.split("/")
-    return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
-
-
-def _parents_below(inner, top):
-    """Path components of `inner` below `top` (each as a full rel path)."""
-    return [p for p in _prefixes(inner) if len(p) > len(top)]
-
-
-def _mount_points():
-    """Every mount point of this system, from /proc/self/mountinfo."""
-    points = set()
+def rule_lines(path, nul):
+    """The lines of a filter file. If it can't be read, rsync says so itself in
+    step 1 and nothing runs."""
+    if path == "-":
+        raise Refused("filter rules can't come from the standard input: only the first pass would get them")
     try:
-        with open("/proc/self/mountinfo", "rb") as table:
-            for line in table:
-                fields = line.split(b" ")
-                if len(fields) > 4:
-                    point = fields[4]
-                    for code, char in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
-                        point = point.replace(code, char)
-                    points.add(fs(point))
-    except OSError:
-        pass                                       # no /proc: the check is skipped
-    return points
+        with open(path, "rb") as rules:
+            data = rules.read()
+    except (OSError, ValueError):
+        return []
+    return data.split(b"\0") if nul else re.split(rb"\r\n|\r|\n", data)
 
 
-def _walk_down(base_fd, rel, mounts=None):
-    """(fd, None) for `rel` below base_fd, or (None, error). Nothing under
-    base_fd is followed: every part is opened with O_DIRECTORY|O_NOFOLLOW, so a
-    symlink fails with ELOOP and anything else than a folder with ENOTDIR.
-    With `mounts`, a part that is a mount point of its own fails with EBUSY:
-    a drive that appeared inside the destination is not this job's to empty."""
-    fd = os.dup(base_fd)
-    try:
-        for part in rel.split("/") if rel else []:
-            if part in ("", ".", ".."):
-                raise OSError(errno.EINVAL, "a path component leads out of the destination")
-            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)                           # only once os.open has succeeded
-            fd = nxt
-            if mounts and _fd_path(fd) in mounts:
-                raise OSError(errno.EBUSY, "a drive is mounted here")
-    except OSError as err:
-        os.close(fd)
-        return None, err
-    return fd, None
+class Options:
+    """The options of the job, every way to write one brought to the same form:
+    "-avn" becomes three, "-f X", "-fX" and "--filter X" become "--filter=X"."""
 
+    def __init__(self, args):
+        self.all = []                              # (long name, or the letter of one without; value or None)
+        rest = iter(args)
+        for arg in rest:
+            if arg.startswith("--") and len(arg) > 2:
+                name, attached, value = arg[2:].partition("=")
+                if not attached:
+                    value = self._next(rest, arg) if name in VALUED else None
+                self.all.append((name, value))
+            elif arg.startswith("-") and arg not in ("-", "--"):
+                letters = arg[1:]
+                while letters:
+                    name, letters, value = LETTERS.get(letters[0], letters[0]), letters[1:], None
+                    if name in VALUED:             # the rest of the cluster is the value ("-essh")
+                        value = letters[1 if letters[0] == "=" else 0:] if letters else self._next(rest, arg)
+                        letters = ""
+                    self.all.append((name, value))
+            else:
+                raise Refused("“%s” is not an rsync option" % arg)
+        for name, _ in self.all:
+            if name in UNSUPPORTED:
+                raise Refused("--%s can't be combined with safe names" % name)
 
-def _accepted_dst(path):
-    """(parts, (dev, ino), missing) for the destination: the part of its
-    resolved path that exists now, which folder that is, and what rsync still
-    has to create below it. Read once, before the job writes anything."""
-    real = os.path.realpath(path).strip("/")
-    parts = real.split("/") if real else []
-    missing = []
-    while True:
+    @staticmethod
+    def _next(rest, arg):
+        value = next(rest, None)
+        if value is None:
+            raise Refused("%s needs a value" % arg)
+        return value
+
+    def on(self, *names):
+        """Whether one of these is in effect. As in rsync, the last word counts."""
+        state = False
+        for name, _ in self.all:
+            if about(name) in names:
+                state = not name.startswith("no-")
+        return state
+
+    def value(self, name):
+        return next((value for given, value in reversed(self.all) if given == name), None)
+
+    def number(self, name):
         try:
-            st = os.stat("/" + "/".join(parts))
-            return parts, (st.st_dev, st.st_ino), missing
-        except OSError:
-            if not parts:
-                return [], None, missing       # no readable root: nothing is opened later
-            missing.insert(0, parts.pop())
+            return int(self.value(name))
+        except (TypeError, ValueError):
+            return None
+
+    def only(self, *names):
+        return [(name, value) for name, value in self.all if about(name) in names]
+
+    def without(self, names):
+        return [(name, value) for name, value in self.all if about(name) not in names]
+
+    def filters(self, scratch):
+        """(rules, per_dir): the filter rules that count, and whether some are
+        read from files in the folders themselves.
+
+        A "clear" rule drops all rules before it. rsync would drop those this
+        file puts in front as well, so it is carried out here and not passed on."""
+        nul = False                                # --from0 counts for the files named after it
+        rules, per_dir = [], False
+        for name, value in self.all:
+            if about(name) == "from0":
+                nul = not name.startswith("no-")
+                rules.append(("from0" if nul else "no-from0", None))
+                continue
+            if name not in FILTERS:
+                continue
+            if name in ("exclude", "include") and value == "!" or name == "filter" and CLEAR_RE.match(value):
+                rules, per_dir = [rule for rule in rules if about(rule[0]) == "from0"], False
+                continue
+            if name == "F" or name == "filter" and PER_DIR_RE.match(value):
+                per_dir = True
+            elif name in ("exclude-from", "include-from"):
+                lines = rule_lines(value, nul)
+                if b"!" in lines:
+                    rules, per_dir = [rule for rule in rules if about(rule[0]) == "from0"], False
+                    after = len(lines) - lines[::-1].index(b"!")
+                    value = scratch.file((b"\0" if nul else b"\n").join(lines[after:]))
+            elif name == "filter" and MERGE_RE.match(value):
+                per_dir |= self._check_merge(MERGE_RE.match(value), nul)
+            rules.append((name, value))
+        return rules, per_dir
+
+    @staticmethod
+    def _check_merge(rule, nul):
+        """Looks through a merged rule file. What clears the list or leads to
+        more files is refused, it would act on the rules this file adds."""
+        modifiers, path = rule.group(1) or rule.group(2) or "", rule.group(3) or ""
+        lines = rule_lines(path, nul)
+        if "-" in modifiers or "+" in modifiers:
+            return False                           # bare patterns, no rules
+        if "C" in modifiers or "w" in modifiers:
+            lines = b" ".join(lines).split()
+        per_dir = False
+        for line in lines:
+            text = line.decode("utf-8", "replace")
+            if CLEAR_RE.match(text) or "C" not in modifiers and re.match(r"merge|\.", text):
+                raise Refused("the filter file “%s” has a “clear” or “merge” rule in it: put the rules into the job itself" % path)
+            per_dir |= "C" not in modifiers and PER_DIR_RE.match(text) is not None
+        return per_dir
 
 
-def _open_accepted(accepted):
-    """(fd, None) for the destination, or (None, error). Every part of its
-    resolved path is opened from "/" with O_DIRECTORY|O_NOFOLLOW, so a part that
-    has become a symlink since the run started fails here instead of moving the
-    deletions and the time stamps into another tree, and what is reached has to
-    be the folder the run started in (same device and inode). Parts rsync only creates during the
-    run have nothing to compare against, but the walk itself proves that nothing
-    was followed on the way to them."""
-    parts, ident, missing = accepted
-    if ident is None:
-        return None, OSError(errno.ENOENT, "the destination cannot be reached")
-    root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fd, why = _walk_down(root_fd, "/".join(parts))
-    finally:
-        os.close(root_fd)
-    if fd is None:
-        return None, why
-    st = os.fstat(fd)
-    if (st.st_dev, st.st_ino) != ident:
-        os.close(fd)
-        return None, OSError(errno.ESTALE, "it is not the folder the run started in")
-    if not missing:
-        return fd, None
-    deeper, why = _walk_down(fd, "/".join(missing))
-    os.close(fd)
-    return deeper, why
+# ---- folders by descriptor
 
-
-def _fd_path(fd):
-    """The path an open directory currently has, or None."""
+def fd_path(fd):
+    """The path an open folder has right now, or None."""
     try:
         return os.readlink("/proc/self/fd/%d" % fd)
     except OSError:
         return None
 
 
-class _DeleteLimit(Exception):
-    """--max-delete ran out in the middle of a folder."""
-
-
-def _remove_at(dir_fd, name, report, dry):
-    """Removes `name` below dir_fd deepest first, never following a symlink.
-    `report(path, is_dir)` sees every entry before it goes and may raise to
-    stop at --max-delete; with `dry` nothing is removed."""
-    sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+def mount_table():
+    """{mount point: file system type} of this system."""
+    table = {}
     try:
-        for child in sorted(os.listdir(sub)):
-            if stat.S_ISDIR(os.lstat(child, dir_fd=sub).st_mode):
-                _remove_at(sub, child, lambda inner, d: report(os.path.join(name, inner), d), dry)
-            else:
-                report(os.path.join(name, child), False)
-                if not dry:
-                    os.unlink(child, dir_fd=sub)
+        with open("/proc/self/mountinfo", "rb") as lines:
+            for line in lines:
+                fields, _, rest = line.partition(b" - ")
+                point = fields.split(b" ")[4]
+                for code, char in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
+                    point = point.replace(code, char)
+                table[os.fsdecode(point)] = os.fsdecode(rest.split(b" ")[0])
+    except (OSError, IndexError):
+        pass                                       # no /proc: nothing is known about mounts
+    return table
+
+
+def open_folder(name, dir_fd, mounts=(), flags=os.O_RDONLY):
+    """The folder `name` in dir_fd. A symlink fails with ELOOP or ENOTDIR. One
+    that is a mount point fails with EBUSY: a drive that appeared inside the
+    destination is not this job's to empty."""
+    fd = os.open(name, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    if mounts and fd_path(fd) in mounts:
+        os.close(fd)
+        raise OSError(errno.EBUSY, "a drive is mounted here")
+    return fd
+
+
+def walk_down(base_fd, rel, mounts=(), make=False):
+    """The folder `rel` below base_fd, following nothing on the way. With
+    `make`, folders that are missing are created."""
+    fd = os.dup(base_fd)
+    try:
+        for part in rel.split("/") if rel else []:
+            if part in ("", ".", ".."):
+                raise OSError(errno.EINVAL, "the path leads out of the folder")
+            if make:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            deeper = open_folder(part, fd, mounts, os.O_PATH)
+            os.close(fd)
+            fd = deeper
+        return open_folder(".", fd)
     finally:
-        os.close(sub)
-    report(name, True)
-    if not dry:
-        os.rmdir(name, dir_fd=dir_fd)
+        os.close(fd)
+
+
+def is_folder(path):
+    """True for a folder, False for anything else, a symlink to a folder too.
+    None if there is nothing."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+class Destination:
+    """The folder the run was confirmed for. Its path is resolved once, before
+    anything is written, and what exists of it stays open until the end. That
+    keeps it recognisable: FAT has no inode numbers of its own, the kernel makes
+    up new ones for a folder it had forgotten in between."""
+
+    def __init__(self, path):
+        real = os.path.realpath(path).strip("/")
+        self.parts, self.missing = real.split("/") if real else [], []
+        while True:
+            try:
+                self.pinned = os.open("/" + "/".join(self.parts), os.O_PATH | os.O_DIRECTORY)
+                break
+            except OSError:
+                if not self.parts:
+                    raise
+                self.missing.insert(0, self.parts.pop())
+
+    def open(self):
+        """The folder, reached from "/" without following a link. ESTALE if the
+        path leads somewhere else than at the start."""
+        top = os.open("/", os.O_PATH | os.O_DIRECTORY)
+        try:
+            fd = walk_down(top, "/".join(self.parts))
+        finally:
+            os.close(top)
+        try:
+            if not os.path.samestat(os.fstat(fd), os.fstat(self.pinned)):
+                raise OSError(errno.ESTALE, "it is not the folder this run started in any more")
+            return walk_down(fd, "/".join(self.missing))
+        finally:
+            os.close(fd)
+
+
+def ignores_case(path):
+    """Whether names that differ only in case mean the same file at `path`: then
+    an entry is also found with its case swapped, though no such name is listed.
+    (Not by inode numbers. FUSE gives the same file another one for every way to
+    write it.) An empty folder is judged by the one it lies in. A drive with
+    nothing on it goes by its type, and if that leaves it open, by the answer
+    that loses no file."""
+    path = os.path.realpath(path)
+    while not os.path.isdir(path):
+        path = os.path.dirname(path)
+    swap = {ord(c): c.swapcase() for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+    table = mount_table()
+    while True:
+        try:
+            names = set(os.listdir(path))
+        except OSError:
+            names = set()
+        for name in names:
+            other, full = name.translate(swap), os.path.join(path, name)
+            if other in names and other != name:
+                return False
+            if other != name and full not in table and os.path.lexists(full):
+                return os.path.lexists(os.path.join(path, other))
+        if path in table or path == "/":
+            return table.get(path) in ("vfat", "msdos", "exfat", "fuseblk")
+        path = os.path.dirname(path)
+
+
+def leads_out(target, rel):
+    """rsync's rule for --safe-links: whether the symlink `rel` points out of
+    the copied tree. A pass that starts further down would count from there."""
+    if not target or target.startswith("/") or target.endswith("/..") and len(target) > 3:
+        return True
+    if "/../" in re.sub(r"^(\.\./+)+", "", target):
+        return True
+    depth = rel.count("/")
+    for part in target.split("/"):
+        depth += {"": 0, ".": 0, "..": -1}.get(part, 1)
+        if depth < 0:
+            return True
+    return False
+
+
+class Scratch:
+    """A private temporary folder, made when it is first needed."""
+
+    def __init__(self):
+        self.path = None
+
+    def folder(self):
+        if self.path is None:
+            self.path = tempfile.mkdtemp(prefix="omarsync-")
+        return tempfile.mkdtemp(dir=self.path)
+
+    def file(self, data):
+        path = os.path.join(self.folder(), "list")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def remove(self):
+        if self.path is not None:
+            shutil.rmtree(self.path, ignore_errors=True)
+
+
+class Entry:
+    """Something on DST that SRC does not have."""
+    __slots__ = ("there", "real", "is_dir", "in_the_way", "inside", "stuck", "goes", "full")
+
+    def __init__(self, there, real, is_dir, in_the_way=False):
+        self.there = there                         # its path below DST
+        self.real = real                           # the same with the names SRC would use
+        self.is_dir = is_dir
+        self.in_the_way = in_the_way               # a folder where SRC has something else of that name
+        self.inside = {}                           # name on DST -> Entry
+        self.stuck = False                         # can't be looked into, so it stays
+        self.goes = False                          # the verdict. In the way: everything in it may go
+        self.full = False                          # may go, but something in it has to stay
+
+
+class LimitReached(Exception):
+    """--max-delete is used up."""
+
+
+class Unsure(Exception):
+    """rsync gave no verdict."""
+
+
+# ---- the job
+
+FINE = (0, 23, 24, 25)           # exit codes after which the run goes on
+OTHER_KIND = "something else has its place on the destination"
+
+
+class Job:
+    def __init__(self, direction, rsync, options, src, dst, scratch):
+        self.direction, self.rsync, self.options, self.dst, self.scratch = direction, rsync, options, dst, scratch
+        self.rename, self.unrename = (to_safe, to_unix) if direction == "to" else (to_unix, to_safe)
+        if re.search(r"(^|/)\.\.?$", src):
+            src += "/"                             # rsync takes "x/." and "x/.." for the contents as well
+        self.src, self.contents = src, src.endswith("/")
+        self.src_base = src if self.contents else (os.path.dirname(src) or ".")
+        on = options.on
+        self.dry, self.quiet = on("dry-run"), on("quiet")
+        self.recursive = on("recursive", "archive")
+        self.deleting, self.force = on(*DELETES), on("force")
+        self.max_delete = options.number("max-delete")
+        if self.max_delete is not None and self.max_delete < 0:
+            self.max_delete = None                 # no limit, as in rsync
+        self.deleted = 0
+        self.backup_dir = options.value("backup-dir")
+        if self.backup_dir:                        # relative ones are meant below DST
+            self.backup_dir = os.path.join(os.path.abspath(dst), self.backup_dir)
+        self.backup = on("backup") or bool(self.backup_dir)
+        self.suffix = options.value("suffix")
+        if self.suffix is None:
+            self.suffix = "" if self.backup_dir else "~"
+        self.copies = []         # paths on DST of what this file has put away instead of deleting it
+        self.late = on("delete-after", "delete-delay")
+        self.rules, self.per_dir = options.filters(scratch)
+        self.keep_times = on("times", "archive") and not on("omit-dir-times")
+
+        self.codes = []
+        self.kids = {}           # folder in SRC -> {name: kind}, kind being the first letter of "ls -l"
+        self.incomplete = False  # something in SRC could not be read
+        self.skipped = set()
+        self.hidden = []         # skipped names the main run would copy
+        self.pruned = set()      # empty folders the job leaves out
+        self.passes = []         # (path, kind) of every unsafe entry, parents first
+        self.cargo = {}          # unsafe folder -> [(path, kind)] of what its pass copies
+        self.kept_folders = []   # folders the main run would take for empty
+        self.absent = set()      # unsafe folders that are not on DST after all
+        self.extra = []          # Entries this file deletes, if rsync agrees
+        self.strangers = []      # folders the main run deletes, if the filters let it
+        self.shields = []        # paths on DST the main run must not delete
+        self.hold = False        # nothing renamed may be deleted at all
+        self.cleared = set()     # folders in the way that are empty now, or would be in a real run
+        self.times = {}          # folders the passes write into -> the times rsync had given them
+        self.targets = {"": ""}
+        self.dest = Destination(dst)
+        self.base, self.mounts, self.nowhere = None, (), None
+        self.blind = ignores_case(dst)
+
+    def complain(self, text, code=23):
+        note(text)
+        self.codes.append(code)
+
+    def on_src(self, rel):
+        return os.path.join(self.src_base, rel)
+
+    def to(self, rel):
+        """Where `rel` goes, below DST."""
+        if rel not in self.targets:
+            parent, name = os.path.split(rel)
+            self.targets[rel] = os.path.join(self.to(parent), self.rename(name))
+        return self.targets[rel]
+
+    def looks_renamed(self, rel):
+        name = os.path.basename(rel)
+        return self.unrename(name) != name
+
+    def result(self):
+        bad = [c for c in self.codes if c not in FINE]
+        if bad:
+            return bad[0] if bad[0] > 0 else 128 - bad[0]     # ended by a signal, in the way of a shell
+        return next((c for c in (23, 24, 25) if c in self.codes), 0)
+
+    def run(self):
+        if not self.read_source():
+            return self.result()
+        if self.is_file and not self.dst.endswith("/") and not os.path.isdir(self.dst):
+            # "rsync FILE NAME": the copy gets the name the job gives it
+            self.codes.append(run([self.rsync] + spell(self.options.all) + ["--", self.src, self.dst])[0])
+            return self.result()
+        if self.deleting or self.force:
+            self.survey()
+            self.judge()
+            if self.extra and not self.rsync_accepts_the_job():
+                return self.result()
+        self.delete(only_in_the_way=self.late)
+        if not self.main_run() or not self.passes and not self.extra or not self.back_to_destination():
+            return self.result()
+        if self.copy_renamed():
+            if self.late:
+                self.delete()
+            self.restore_times()
+        return self.result()
+
+    # ---- step 1: what the job copies
+
+    def list_source(self, *more):
+        """(path, kind) of what the job copies, or None if rsync can't tell."""
+        same_view = self.options.only("copy-links", "copy-dirlinks", "copy-unsafe-links", "one-file-system", "cvs-exclude", *more)
+        listing = subprocess.run([self.rsync, "--list-only", "-8", "-r" if self.recursive else "-d"]
+                                 + spell(same_view + self.rules) + ["--", self.src], stdout=subprocess.PIPE)
+        if listing.returncode not in (0, 24):      # 24: gone while listing, so there is nothing to copy
+            self.codes.append(listing.returncode)
+        if listing.returncode not in FINE:
+            note("could not list the source (rsync exit %d)" % listing.returncode)
+            return None
+        self.incomplete = self.incomplete or listing.returncode == 23
+        found = (LIST_RE.match(line) for line in listing.stdout.split(b"\n"))
+        return [(os.fsdecode(unescape(m.group(2))), m.group(1).decode()) for m in found if m]
+
+    def read_source(self):
+        entries = self.list_source("prune-empty-dirs")
+        if entries is None:
+            return False
+        if self.options.on("prune-empty-dirs"):
+            self.pruned = {rel for rel, kind in self.list_source() or () if kind == "d"} - {rel for rel, _ in entries}
+        self.top_listed = any(rel == "." for rel, _ in entries)
+        entries = [entry for entry in entries if entry[0] != "."]
+        if not self.recursive and not self.options.on("dirs", "old-dirs", "old-d"):
+            # rsync skips folders then, and with them everything in them
+            entries = [] if self.contents else [e for e in entries if e[1] != "d"]
+            self.top_listed = False
+        self.is_file = not self.contents and len(entries) == 1 and entries[0][1] != "d"
+        self.assign(entries)
+        return True
+
+    def skip(self, rel, text):
+        self.skipped.add(rel)
+        self.complain(text)
+
+    def assign(self, entries):
+        """Decides who copies what: the main run, a pass of its own, or nobody."""
+        for rel, kind in entries:
+            parent, name = os.path.split(rel)
+            self.kids.setdefault(parent, {})[name] = kind
+        for parent in self.kids:
+            self.skip_same_names(parent)
+        copied_by = {}                             # folder -> root of its pass, "" for the main run, None for nobody
+        held = set()                               # folders in which the main run copies something
+        first = {}                                 # on a drive that ignores case: folded path -> (path, kind)
+        for rel, kind in entries:
+            parent, name = os.path.split(rel)
+            by = copied_by.get(parent, "")
+            unsafe = self.rename(name) != name
+            if by is not None and rel not in self.skipped and self.blind:
+                other = first.setdefault(fold(self.to(rel)), (rel, kind))
+                # Two folders become one. That does no harm unless the job
+                # deletes: each would then throw out what the other one brought.
+                if other[0] != rel and not (kind == other[1] == "d" and not self.deleting):
+                    self.skip(rel, "“%s” and “%s” differ only in case, which this drive can't tell apart: “%s” is skipped, "
+                              "rename one of them" % (other[0], rel, rel))
+            if by is None or rel in self.skipped:
+                if by == "" and not unsafe:
+                    self.hidden.append(rel)
+                by = None
+            elif unsafe:
+                self.passes.append((rel, kind))
+                by = rel
+                if kind == "d":
+                    self.cargo[rel] = []
+            elif by:
+                self.cargo[by].append((rel, kind))
+            elif kind != "d":
+                while parent and parent not in held:
+                    held.add(parent)
+                    parent = os.path.dirname(parent)
+            if kind == "d":
+                copied_by[rel] = by
+        if self.options.on("prune-empty-dirs"):
+            self.kept_folders = [rel for rel, by in copied_by.items() if by == "" and rel not in held]
+
+    def skip_same_names(self, parent):
+        """Names that would become the same one: only one is copied, the one that
+        has that name already if there is any."""
+        same = {}
+        for name in self.kids[parent]:
+            same.setdefault(self.rename(name), []).append(name)
+        for target, names in same.items():
+            if target in (".", ".."):
+                # Copied back, "．" and "．．" become "." and "..": the pass
+                # would write into, and empty, the destination or the folder
+                # above it. A drive can hold such names.
+                for name in names:
+                    self.skip(os.path.join(parent, name), "“%s” would become “%s”, which leads out of its folder: skipped"
+                              % (os.path.join(parent, name), os.path.join(self.to(parent), target)))
+            elif len(names) > 1:
+                names.sort(key=lambda name: name != target)
+                for name in names[1:]:
+                    self.skip(os.path.join(parent, name), "“%s” and “%s” in “%s” get the same name: “%s” is skipped, "
+                              "rename one of them" % (names[0], name, parent or ".", name))
+
+    # ---- step 2: what rsync would overlook or misjudge on DST
+
+    def survey(self):
+        if self.deleting and self.incomplete and not self.options.on("ignore-errors"):
+            # What could not be read looks as if it were gone. rsync deletes
+            # nothing at all then, so neither does this.
+            note("the source could not be read completely: renamed leftovers on the destination are kept")
+            self.deleting, self.hold = False, True
+        if not self.top_listed and self.contents or not self.kids and not self.contents:
+            return                                 # there is no source
+        try:
+            self.base = self.dest.open()
+        except OSError as err:
+            if err.errno != errno.ENOENT:          # else: rsync has yet to create it
+                self.complain("cannot open the destination “%s” (%s): renamed leftovers there are kept" % (self.dst, reason(err)))
+                self.hold = True
+            return
+        here = fd_path(self.base)
+        self.mounts = frozenset(p for p in mount_table() if here and p.startswith(here.rstrip("/") + "/"))
+        if self.options.on("one-file-system"):
+            top = self.src_base if self.contents else self.src
+            self.src_device = os.lstat(top).st_dev if os.path.lexists(top) else None
+        try:
+            self.look_into(self.base, "", False)
+        except OSError as err:
+            self.cannot_enter(self.dst, err)
+
+    def syncs(self, rel):
+        """Whether rsync looks after what is in this folder: only with recursion,
+        and with --one-file-system not where another drive is mounted."""
+        if not self.recursive:
+            return False
+        if not self.options.on("one-file-system"):
+            return True
+        try:
+            return os.stat(self.on_src(rel)).st_dev == self.src_device
+        except OSError:
+            return False
+
+    def look_into(self, fd, rel, ours):
+        """Compares a folder of SRC with its copy. `ours`: it is a renamed folder
+        or lies in one, so the main run doesn't delete anything there."""
+        here, kinds = self.to(rel), self.kids.get(rel, {})
+        expected = {}
+        for name in kinds:
+            if os.path.join(rel, name) not in self.skipped:
+                expected[self.rename(name)] = name
+        for name in kinds:
+            expected.setdefault(self.rename(name), name)
+        with os.scandir(fd) as entries:
+            found = {e.name: (e.is_dir(follow_symlinks=False), e.is_symlink()) for e in entries}
+        # Two names that are both there are not the same to this drive after all
+        folded = {fold(target): target for target in expected if target not in found} if self.blind else {}
+        for name, (is_dir, is_link) in sorted(found.items()):
+            there = os.path.join(here, name)
+            target = name if name in expected else folded.get(fold(name))
+            if target is not None:
+                mine = expected[target]
+                child, kind, renamed = os.path.join(rel, mine), kinds[mine], ours or mine != target
+                if target != name and not renamed:
+                    self.shields.append(there)     # the same file, written differently
+                if child in self.skipped:
+                    continue
+                if is_dir and kind == "d":
+                    if self.syncs(child):
+                        self.step_into(fd, name, there, child, renamed)
+                elif is_dir:
+                    if not renamed:
+                        self.strangers.append(Entry(there, child, True, in_the_way=True))
+                    elif self.takes_over(child, kind):
+                        self.extra.append(Entry(there, child, True, in_the_way=True))
+                elif is_link and kind == "d" and self.options.on("keep-dirlinks") and self.syncs(child):
+                    self.complain("“%s” is not a real folder on the destination: renamed leftovers in it are kept" % there)
+            elif not self.deleting or not rel and not self.contents:
+                pass                               # DST itself holds more than this job's folder
+            elif not ours and self.unrename(name) == name:
+                if is_dir:                         # rsync deletes it, but may not know what is in it
+                    self.strangers.append(Entry(there, os.path.join(rel, name), True))
+            elif self.rename(name) == name:        # else it isn't from this job, and rsync leaves it alone
+                self.extra.append(Entry(there, os.path.join(rel, self.unrename(name)), is_dir))
+
+    def takes_over(self, rel, kind):
+        """Whether rsync is sure to put this in the place of a folder DST has
+        there. If that hangs on more than the options, nothing is cleared away."""
+        on = self.options.on
+        if on("ignore-existing", "existing", "ignore-non-existing", "update", "max-size", "min-size"):
+            return False
+        return self.is_copied(rel, kind)
+
+    def link_target(self, rel):
+        try:
+            return os.readlink(self.on_src(rel))
+        except OSError:
+            return ""                              # gone in the meantime
+
+    def is_copied(self, rel, kind):
+        """Whether the job copies things of this kind at all."""
+        on = self.options.on
+        if kind == "l":
+            return on("links", "archive") and not (on("safe-links") and leads_out(self.link_target(rel), rel))
+        return on("specials", "archive", "D") if kind in "ps" else on("devices", "archive", "D") if kind in "bc" else True
+
+    def step_into(self, fd, name, there, rel, ours):
+        try:
+            sub = open_folder(name, fd, self.mounts)
+        except OSError as err:
+            return self.cannot_enter(there, err)
+        try:
+            self.look_into(sub, rel, ours)
+        except OSError as err:
+            self.cannot_enter(there, err)
+        finally:
+            os.close(sub)
+
+    def cannot_enter(self, there, err):
+        if err.errno == errno.ENOENT:
+            return
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            self.complain("“%s” is not a real folder on the destination: renamed leftovers in it are kept" % there)
+        elif err.errno == errno.EBUSY:
+            self.complain("a drive is mounted inside “%s”: renamed leftovers there are kept" % there)
+        else:
+            self.complain("cannot open “%s” on the destination (%s): renamed leftovers in it are kept" % (there, reason(err)))
+
+    def judge(self):
+        """Leaves in `extra` what may be deleted, and turns what has to stay in
+        a folder the main run deletes into `shields`."""
+        if not self.extra and not self.strangers:
+            return
+        if self.per_dir:
+            # These rules come from files in the folders themselves
+            if self.extra:
+                self.complain("the job reads filter rules from files in the folders: renamed leftovers on the destination are kept")
+            self.extra, self.hold = [], True
+            return
+        try:
+            # First without looking inside: what the filters keep as a whole, a
+            # safety copy or somebody else's cache, needs no closer look. About a
+            # folder that is in the way rsync doesn't ask them, only about what
+            # is in it.
+            self.ask([e for e in self.extra + self.strangers if not e.in_the_way])
+            self.extra = [e for e in self.extra if e.goes or e.in_the_way]
+            self.strangers = [e for e in self.strangers if e.goes or e.in_the_way]
+            for entry in self.extra + self.strangers:
+                if entry.is_dir:
+                    self.read_entry(entry)
+            self.strangers = [e for e in self.strangers if self.has_other_names(e)]
+            self.ask([e for e in self.extra if e.is_dir] + self.strangers)
+        except (OSError, Unsure, RecursionError) as err:
+            self.complain("could not check what the filters protect on the destination (%s): renamed leftovers there are kept"
+                          % reason(err))
+            self.extra, self.hold = [], True
+            return
+        for entry in self.strangers:
+            self.shields.extend(self.spared(entry))
+
+    def read_entry(self, entry):
+        """Fills in what a folder on DST holds."""
+        try:
+            parent, name = os.path.split(entry.there)
+            above = walk_down(self.base, parent, self.mounts)
+            try:
+                self._read_folder(above, name, entry)
+            finally:
+                os.close(above)
+        except OSError as err:
+            entry.stuck = True
+            self.cannot_enter(entry.there, err)
+
+    def _read_folder(self, above, name, entry):
+        try:
+            fd = open_folder(name, above, self.mounts)
+        except OSError as err:
+            entry.stuck = True
+            return self.cannot_enter(entry.there, err)
+        try:
+            with os.scandir(fd) as entries:
+                found = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries)
+            for child, is_dir in found:
+                inner = entry.inside[child] = Entry(os.path.join(entry.there, child),
+                                                    os.path.join(entry.real, self.unrename(child)), is_dir)
+                if is_dir:
+                    self._read_folder(fd, child, inner)
+        finally:
+            os.close(fd)
+
+    def has_other_names(self, entry):
+        return entry.stuck or any(self.unrename(name) != name or self.has_other_names(inner)
+                                  for name, inner in entry.inside.items())
+
+    def ask(self, entries):
+        """Marks each entry, and what is known to be in it, with what rsync's
+        --delete would do to it."""
+        if not entries:
+            return
+        verdicts = [("real", self.rsync_deletes(entries, "real", self.rules))]
+        # A rule may also spell a name the way it is on DST: someone who protects
+        # a folder that only the drive has copies its name from there. On the
+        # way back DST has the real names, and the job's rules, often those of the
+        # job in the other direction, mean them.
+        second = self.rules
+        if self.direction == "to":
+            second = [rule for rule in self.rules if about(rule[0]) == "from0" or self.mentions_renamed(rule)]
+        if any(about(name) != "from0" for name, _ in second):
+            verdicts.append(("there", self.rsync_deletes(entries, "there", second)))
+
+        def decide(entry):
+            free = not entry.stuck and (entry.in_the_way or all(getattr(entry, names) in gone for names, gone in verdicts))
+            # not a generator: every entry needs its verdict
+            entry.goes = all([decide(inner) for inner in entry.inside.values()]) and free
+            entry.full = free and not entry.goes
+            return entry.goes
+        for entry in entries:
+            decide(entry)
+
+    def mentions_renamed(self, rule):
+        name, value = rule
+        text = value or ""
+        merge = MERGE_RE.match(text) if name == "filter" else None
+        path = value if name in ("exclude-from", "include-from") else merge.group(3) if merge else None
+        if path:
+            text += b"".join(rule_lines(path, True)).decode("utf-8", "replace")
+        return not RENAMED_CHARS.isdisjoint(text)
+
+    def rsync_deletes(self, entries, names, rules):
+        """Asks rsync: which of these would --delete remove? They are laid out as
+        empty files in a folder of their own, next to a source that only has the
+        folders they are in, and a file for each folder that is in the way. A
+        folder it would remove if only it were empty is in the answer too."""
+        top = self.scratch.folder()
+        src, dst = os.path.join(top, "src"), os.path.join(top, "dst")
+        os.mkdir(src)
+        os.mkdir(dst)
+        made = {""}
+
+        def ignore_file(path, folder):             # --cvs-exclude reads one in every folder, on both sides
+            if not self.options.on("cvs-exclude"):
+                return
+            try:
+                fd = os.open(os.path.join(path, ".cvsignore"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                return
+            with open(fd, "rb") as rules_there:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    with open(os.path.join(folder, ".cvsignore"), "wb") as copy:
+                        copy.write(rules_there.read(1 << 20))
+
+        def parent(rel):                           # a folder both sides have
+            path = rel if names == "real" else self.to(rel)
+            if path not in made:
+                parent(os.path.dirname(rel))
+                os.mkdir(os.path.join(src, path))
+                os.mkdir(os.path.join(dst, path))
+                made.add(path)
+                ignore_file(self.on_src(rel), os.path.join(src, path))
+                ignore_file(os.path.join(self.dst, self.to(rel)), os.path.join(dst, path))
+
+        def lay_out(entry):
+            path = os.path.join(dst, getattr(entry, names))
+            if entry.in_the_way:
+                with open(os.path.join(src, getattr(entry, names)), "wb"):
+                    pass
+            if entry.is_dir:
+                os.makedirs(path, exist_ok=True)   # two names may come down to one
+                ignore_file(os.path.join(self.dst, entry.there), path)
+                for inner in entry.inside.values():
+                    lay_out(inner)
+            elif os.path.isdir(path):
+                raise Unsure("two names come down to one")
+            else:
+                with open(path, "wb"):
+                    pass
+
+        ignore_file(self.src_base, src)
+        ignore_file(self.dst, dst)
+        for entry in entries:
+            parent(os.path.dirname(entry.real))
+            lay_out(entry)
+        # These add rules of their own: partial files are protected, and safety
+        # copies unless the job only has --force
+        own_rules = ["delete-excluded", "cvs-exclude", "partial", "partial-dir", "delay-updates"] \
+            + ([] if self.backup_dir or not self.options.on(*DELETES) else ["backup", "suffix"])
+        verdict = subprocess.run([self.rsync, "-r", "--delete", "--dry-run", "--itemize-changes", "-8"]
+                                 + spell(self.options.only(*own_rules) + rules) + ["--", src + "/", dst + "/"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        shutil.rmtree(top, ignore_errors=True)
+        # 23: it can't make way because something in the folder has to stay
+        if verdict.returncode != 0 and not (verdict.returncode == 23 and any(entry.in_the_way for entry in entries)):
+            sys.stderr.write(os.fsdecode(verdict.stderr))
+            raise Unsure("rsync exit %d" % verdict.returncode)
+        gone = (DELETING_RE.match(line) or PINNED_RE.match(line) for line in verdict.stdout.split(b"\n"))
+        return {os.fsdecode(unescape(m.group(2))).rstrip("/") for m in gone if m}
+
+    def spared(self, entry):
+        """The topmost paths that have to stay in a folder rsync deletes. It
+        doesn't try to delete what is protected, so delete() has to say which
+        folders are only there because they are not empty."""
+        def any_goes(e):
+            return e.goes or any(any_goes(inner) for inner in e.inside.values())
+        if not entry.in_the_way and not any_goes(entry):
+            if entry.full:
+                self.extra.append(entry)
+            return [entry.there]
+        return [path for inner in entry.inside.values() if not inner.goes for path in self.spared(inner)]
+
+    def rsync_accepts_the_job(self):
+        """rsync looks at its options before it does anything. The deletions of
+        this file come first, so it is asked beforehand: a job it would refuse
+        must not have deleted anything."""
+        empty = self.scratch.folder()
+        trial = subprocess.run([self.rsync, "--dry-run"] + self.main_options(None, ["log-file"])
+                               + ["--", empty + "/", os.path.join(empty, "none") + "/"], stdout=subprocess.DEVNULL)
+        if trial.returncode in FINE:
+            return True
+        self.codes.append(trial.returncode)
+        return False
+
+    # ---- deleting
+
+    def delete(self, only_in_the_way=False):
+        """Deletes what judge() left in `extra`."""
+        rest = []
+        for entry in self.extra:
+            if only_in_the_way and not entry.in_the_way:
+                rest.append(entry)
+                continue
+            try:
+                above = walk_down(self.base, os.path.dirname(entry.there), self.mounts)
+            except OSError as err:
+                self.cannot_enter(os.path.dirname(entry.there) or self.dst, err)
+                continue
+            try:
+                st = os.fstat(above)
+                self.sweep(above, os.path.basename(entry.there), entry)
+                if self.keep_times and not self.dry:
+                    # The folder keeps its time, or rsync would report it as changed
+                    os.utime(above, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except LimitReached:
+                # rsync stops at the limit as well and exits 25
+                self.complain("--max-delete=%d reached: renamed leftovers on the destination are kept" % self.max_delete, 25)
+                rest = []
+                break
+            except OSError:
+                pass                               # not our folder: its time stays as it is
+            finally:
+                os.close(above)
+        self.extra = rest
+
+    def sweep(self, above, name, entry):
+        """Deletes an entry as far as the verdict goes, the deepest things first."""
+        if entry.is_dir and entry.inside:
+            try:
+                fd = open_folder(name, above, self.mounts)
+            except OSError as err:
+                return self.cannot_enter(entry.there, err)
+            try:
+                for child, inner in entry.inside.items():
+                    self.sweep(fd, child, inner)
+            finally:
+                os.close(fd)
+        if entry.full:
+            self.say(b"cannot delete non-empty directory: " + shown(entry.real))
+        if not entry.goes:
+            return
+        if entry.in_the_way:                       # empty now: rsync takes it away itself, or make_way()
+            self.cleared.add(entry.there)
+            return
+        if self.max_delete is not None and self.deleted >= self.max_delete:
+            raise LimitReached()
+        try:
+            if self.dry:
+                pass
+            elif entry.is_dir:
+                os.rmdir(name, dir_fd=above)
+            else:
+                self.put_away(above, name, entry.there)
+        except FileNotFoundError:
+            return
+        except OSError as err:
+            if err.errno == errno.ENOTEMPTY:       # filled again in the meantime
+                self.say(b"cannot delete non-empty directory: " + shown(entry.real))
+            else:
+                self.complain("cannot delete “%s”: %s" % (entry.there, reason(err)))
+            return
+        self.deleted += 1
+        self.say(b"*deleting   " + shown(entry.real) + (b"/" if entry.is_dir else b""))
+
+    def say(self, line):
+        if not self.quiet:
+            out(line + b"\n")
+
+    def put_away(self, above, name, there):
+        """Removes something that is not a folder. If the job keeps what it
+        replaces or deletes, that is where it goes, under the path it had."""
+        if not self.backup or not self.backup_dir and name.endswith(self.suffix):
+            return os.unlink(name, dir_fd=above)
+        self.copies.append(there + self.suffix)
+        if not self.backup_dir:
+            return os.rename(name, name + self.suffix, src_dir_fd=above, dst_dir_fd=above)
+        folder, copy = self.keep_in(os.path.dirname(there)), name + self.suffix
+        while is_folder(os.path.join(self.backup_dir, folder, copy)):
+            copy += "~"
+        os.makedirs(self.backup_dir, exist_ok=True)
+        top = os.open(self.backup_dir, os.O_PATH | os.O_DIRECTORY)
+        try:
+            place = walk_down(top, folder, make=True)
+        finally:
+            os.close(top)
+        try:
+            try:
+                os.rename(name, copy, src_dir_fd=above, dst_dir_fd=place)
+            except OSError as err:
+                if err.errno != errno.EXDEV:
+                    raise
+                self.copy_away(above, name, place, copy)
+                os.unlink(name, dir_fd=above)
+        finally:
+            os.close(place)
+
+    def keep_in(self, folder):
+        """The path below the backup dir for safety copies from `folder` on DST.
+        It is the same, unless an older copy is in the way, of a file that had
+        the name of this folder. rsync would delete that one, or not even start."""
+        kept = ""
+        for part in folder.split("/") if folder else []:
+            kept = os.path.join(kept, part)
+            while is_folder(os.path.join(self.backup_dir, kept)) is False:
+                kept += "~"
+        return kept
+
+    def copy_away(self, above, name, place, copy):
+        """A safety copy on another file system has to be a real copy."""
+        st = os.lstat(name, dir_fd=above)
+        try:
+            os.unlink(copy, dir_fd=place)
+        except FileNotFoundError:
+            pass
+        if stat.S_ISLNK(st.st_mode):
+            return os.symlink(os.readlink(name, dir_fd=above), copy, dir_fd=place)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EXDEV, "can't keep a copy of a special file")
+        with open(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=above), "rb") as old, \
+                open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=place), "wb") as new:
+            shutil.copyfileobj(old, new, 1 << 20)
+            new.flush()
+            try:
+                os.fchmod(new.fileno(), stat.S_IMODE(st.st_mode))
+            except OSError:
+                pass                               # a drive without permissions
+            os.utime(new.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.fsync(new.fileno())
+
+    # ---- step 3: the job itself
+
+    def main_options(self, limit, drop=()):
+        unsafe, renamed = name_patterns(self.direction)
+        # "p": inside a folder that has left SRC as a whole these rules don't
+        # count, it goes with everything in it. What has to stay there all the
+        # same is named one by one in `shields`.
+        protect = "P " if self.hold else "Pp "
+        # rsync doesn't leave out an empty folder that is protected. These rules
+        # are about what is on DST, so they must not have that effect.
+        kept = self.pruned.intersection(self.shields).union(rel for rel in self.pruned if self.looks_renamed(rel))
+        rules = self.protect_copies() + ["- " + literal(rel) for rel in self.hidden] + ["H " + literal(rel) for rel in sorted(kept)] \
+            + ["P " + literal(path) for path in self.shields + self.kept_folders] \
+            + ["-p " + p for p in unsafe] + [protect + p for p in renamed]
+        return spell(self.options.without(FILTERS | {"from0", "max-delete"} | set(drop))) \
+            + ([] if limit is None else ["--max-delete=%d" % limit]) \
+            + ["--from0", "--filter=merge " + self.scratch.file(os.fsencode("\0".join(rules))), "--no-from0"] \
+            + spell(self.rules)
+
+    def protect_copies(self):
+        """The safety copies this file has just made are new to the main run,
+        and it would delete them. rsync's own are made after it has looked."""
+        paths = self.copies
+        if paths and self.backup_dir:
+            parts = os.path.relpath(os.path.realpath(self.backup_dir), os.path.realpath(self.dst)).split("/")
+            paths = [] if parts[0] in (".", "..") else ["/".join(parts[:n + 1]) for n in range(len(parts))]
+        return ["P " + literal(path) for path in paths]
+
+    def main_run(self):
+        limit = self.max_delete
+        if limit is not None:
+            # One budget for both: what this file has deleted, or still will
+            def count(entry):
+                return (entry.goes and not entry.in_the_way) + sum(map(count, entry.inside.values()))
+            limit = max(0, limit - self.deleted - sum(count(entry) for entry in self.extra))
+        # Without a slash rsync would take a new DST for the copy of a folder in
+        # which it finds nothing but unsafe names, not for the place to put it.
+        dst = os.path.join(self.dst, "") if self.passes and not self.is_file else self.dst
+        code, lines = run([self.rsync] + self.main_options(limit) + ["--", self.src, dst])
+        self.codes.append(code)
+        if IO_ERROR_LINE in lines or self.quiet and code == 23 and not self.options.on("ignore-errors"):
+            self.stop_deleting()
+        return code in FINE
+
+    def stop_deleting(self):
+        if self.extra:
+            self.complain("the source could not be read completely: renamed leftovers on the destination are kept")
+            self.extra = []
+
+    def back_to_destination(self):
+        """Opens DST again after the main run, which may have created it. If the
+        path leads somewhere else by now, nothing more is written."""
+        if self.base is not None:
+            os.close(self.base)
+            self.base = None
+        try:
+            self.base = self.dest.open()
+        except OSError as err:
+            if err.errno == errno.ENOENT:
+                return self.dry or self.make_destination()
+            if err.errno in (errno.ELOOP, errno.ENOTDIR, errno.ESTALE):
+                self.complain("the destination “%s” is not the folder this run started in any more: the rest is left undone" % self.dst)
+            else:
+                self.complain("cannot open the destination “%s” (%s): the rest is left undone" % (self.dst, reason(err)))
+            return False
+        return True
+
+    def make_destination(self):
+        """rsync creates the destination only if it has something to put there,
+        which is not the case when everything in SRC has an unsafe name."""
+        if not self.passes or self.options.on("existing", "ignore-non-existing"):
+            return True
+        try:
+            (os.makedirs if self.options.on("mkpath") else os.mkdir)(self.dst)
+            self.base = self.dest.open()
+            return True
+        except OSError as err:
+            self.complain("cannot create the destination “%s”: %s" % (self.dst, reason(err)), 11)
+            return False
+
+    # ---- step 4: one pass per unsafe entry
+
+    def pass_options(self, folder, follow=False):
+        """The job's options for a pass that writes into `folder` (a path in SRC).
+        `follow`: for links --copy-unsafe-links replaces by what they point to.
+        rsync copies those, but never removes them from SRC."""
+        options = [("copy-links", None)] if follow else []
+        for name, value in self.options.without(NOT_IN_A_PASS | (MOVES if follow else frozenset())):
+            if name == "backup-dir":               # every pass keeps its files where the job would
+                value = os.path.join(self.backup_dir, self.keep_in(self.to(folder)))
+            elif name == "temp-dir":
+                value = os.path.join(os.path.abspath(self.dst), value)
+            elif name == "info":
+                value = ",".join(flag for flag in value.split(",") if flag != "progress2")
+                if not value:
+                    continue
+            options.append((name, value))
+        return spell(options) + ["--no-recursive", "--dirs"]
+
+    def copy_renamed(self):
+        for rel, kind in self.passes:
+            if any(rel.startswith(folder + "/") for folder in self.absent):
+                continue
+            target = self.prepare(rel, kind)
+            if target is None:
+                if kind == "d":
+                    self.absent.add(rel)
+                continue
+            code = self.copy_folder(rel, target) if kind == "d" else self.copy_file(rel, kind, target)
+            self.codes.append(code)
+            if code not in FINE:
+                return False
+        return True
+
+    def prepare(self, rel, kind):
+        """The path a pass may write `rel` to, or None if it can't run.
+
+        rsync makes way for a file whatever stands in its place, except for the
+        path it is given on the command line: there it follows a symlink, and
+        copies a file *into* a folder. So that is looked after here."""
+        there, parent, on = self.to(rel), os.path.dirname(rel), self.options.on
+        path, name, is_dir = os.path.join(self.dst, there), os.path.basename(there), kind == "d"
+        if not os.path.lexists(self.on_src(rel)):
+            sys.stderr.write("file has vanished: \"%s\"\n" % os.fsdecode(shown(self.on_src(rel))))
+            self.codes.append(24)
+            return None
+        if not self.is_copied(rel, kind):
+            self.say(b"skipping non-regular file \"" + shown(rel) + b"\"")
+            return None
+        void = None
+        if self.dry:                               # an empty folder stands in for what only a real run creates
+            self.nowhere = self.nowhere or self.scratch.folder()
+            void = os.path.join(self.nowhere, name)
+        try:
+            if self.base is None:
+                raise FileNotFoundError(errno.ENOENT, "there is no destination yet")
+            if on("keep-dirlinks"):                # links to folders are meant to be followed
+                above = os.open(os.path.join(self.dst, self.to(parent)), os.O_RDONLY | os.O_DIRECTORY)
+            else:
+                above = walk_down(self.base, self.to(parent), self.mounts)
+        except OSError as err:
+            if self.dry:
+                return void                        # its folder is only created by a real run
+            if err.errno != errno.ENOENT or not on("existing", "ignore-non-existing"):
+                self.complain("cannot copy “%s” to “%s”: %s" % (rel, there, reason(err)))
+            return None
+        try:
+            st = os.fstat(above)
+            self.times.setdefault(self.to(parent), (st.st_atime_ns, st.st_mtime_ns))
+            return self.make_way(above, name, path, there, rel, kind, is_dir, void)
+        except OSError as err:
+            self.complain("cannot copy “%s” to “%s”: %s" % (rel, there, reason(err)))
+            return None
+        finally:
+            os.close(above)
+
+    def make_way(self, above, name, path, there, rel, kind, is_dir, void):
+        on = self.options.on
+        try:
+            st = os.lstat(name, dir_fd=above)
+        except FileNotFoundError:
+            if is_dir:
+                if on("existing", "ignore-non-existing"):
+                    return None
+                if not self.dry:                   # say why it can't be created, and go on with the others
+                    os.mkdir(name, dir_fd=above)
+                    os.rmdir(name, dir_fd=above)
+            return path
+        if is_dir:
+            fits = stat.S_ISDIR(st.st_mode) or on("keep-dirlinks") and os.path.isdir(path)
+        else:
+            try:                                   # follows a symlink, as rsync would
+                fits = not stat.S_ISDIR(os.stat(path).st_mode)
+            except FileNotFoundError:
+                fits = True
+            except OSError:                        # one that leads in a circle or through a file: rsync would give up
+                fits = False
+        if fits:
+            return path
+        if on("ignore-existing"):
+            if self.kids.get(rel):                 # rsync can't put them anywhere either
+                raise OSError(errno.EEXIST, OTHER_KIND)
+            return None
+        if kind == "l" and stat.S_ISLNK(st.st_mode) and os.readlink(name, dir_fd=above) == self.link_target(rel):
+            if on(*MOVES) and not self.dry:        # up to date, only SRC still has it
+                os.unlink(name, dir_fd=above)
+                return path
+            return None
+        if self.dry and there in self.cleared:
+            return void
+        if kind == "-" and on("max-size", "min-size", "update") or not is_dir and on("existing", "ignore-non-existing"):
+            raise OSError(errno.EEXIST, OTHER_KIND)   # it may not be copied at all
+        if stat.S_ISDIR(st.st_mode):               # only an empty one makes way, delete() has seen to the rest
+            fd = open_folder(name, above, self.mounts)
+            try:
+                if os.listdir(fd):
+                    raise OSError(errno.EEXIST, OTHER_KIND)
+            finally:
+                os.close(fd)
+            if not self.dry:
+                os.rmdir(name, dir_fd=above)
+        elif not self.dry:
+            self.put_away(above, name, there)
+        if self.dry and on("existing", "ignore-non-existing"):   # rsync would only look for it in the empty folder
+            self.say(b"cd+++++++++ " + shown(rel) + b"/")
+            return None
+        return void or path
+
+    def still_there(self, cargo):
+        """The entries of a listing that SRC still has."""
+        gone = [rel for rel, _ in cargo if not os.path.lexists(self.on_src(rel))]
+        for rel in gone:
+            sys.stderr.write("file has vanished: \"%s\"\n" % os.fsdecode(shown(self.on_src(rel))))
+        if gone:
+            self.codes.append(24)
+            gone = set(gone)
+            cargo = [item for item in cargo if item[0] not in gone]
+        return cargo
+
+    def copy_folder(self, rel, target):
+        links, followed = [], []
+        for item, kind in self.still_there(self.cargo[rel]):
+            if not self.is_copied(item, kind):
+                self.say(b"skipping non-regular file \"" + shown(item) + b"\"")
+                continue
+            if self.dry and self.to(item) in self.cleared:
+                # The folder there is only emptied by a real run. A dry one would say that it can't make way.
+                self.say(NEW[kind] + shown(item) + (b" -> " + shown(self.link_target(item)) if kind == "l" else b""))
+                continue
+            # listed as a file or folder although it is a symlink:
+            # --copy-unsafe-links wants what it points to
+            follow = kind != "l" and self.options.on("copy-unsafe-links") and os.path.islink(self.on_src(item))
+            (followed if follow else links).append(item)
+        code = self.send(rel, links, target)
+        if followed and code in FINE:
+            self.codes.append(code)
+            code = self.send(rel, followed, target, follow=True)
+            self.stays_behind(followed)
+        if code == 23:
+            self.check_readable(item for item, kind in self.cargo[rel] if kind == "-")
+        return code
+
+    def stays_behind(self, links):
+        if self.options.on(*MOVES) and not self.dry:
+            for rel in links:
+                self.complain("“%s” is a link that leads out of the source: what it points to was copied, the link stays" % rel)
+
+    def send(self, root, items, target, follow=False):
+        """Copies `items`, paths in SRC below `root`, and the attributes of root
+        itself. What is not named is not copied."""
+        argv = [self.rsync] + self.pass_options(root, follow)
+        stdin = None
+        if items:
+            # "./" in front makes rsync include the folder itself. Not DST,
+            # though, if the job is not about its contents.
+            front = b"./" if root or self.contents else b""
+            cut = len(root) + 1 if root else 0
+            stdin = open(self.scratch.file(b"".join(front + os.fsencode(item[cut:]) + b"\0" for item in items)), "rb")
+            argv += ["--relative", "--from0", "--files-from=-"]
+        else:
+            argv += ["--filter=- *"]
+        try:
+            return run(argv + ["--", os.path.join(self.on_src(root), ""), os.path.join(target, "")],
+                       prefix=shown(root), stdin=stdin, folders=not follow)[0]
+        finally:
+            if stdin:
+                stdin.close()
+
+    def copy_file(self, rel, kind, target):
+        follow = kind != "l" and self.options.on("copy-unsafe-links") and os.path.islink(self.on_src(rel))
+        argv = [self.rsync] + self.pass_options(os.path.dirname(rel), follow)
+        called = shown(rel) + (b" -> " + shown(self.link_target(rel)) if kind == "l" else b"")
+        code = run(argv + ["--", self.on_src(rel), target], rename=called)[0]
+        if follow and code in FINE:
+            self.stays_behind([rel])
+        if code == 23 and kind == "-":
+            self.check_readable([rel])
+        return code
+
+    def check_readable(self, rels):
+        """A file that can't be read is an error on the side of the source, and
+        after one rsync deletes nothing any more."""
+        if self.extra and not self.options.on("ignore-errors") \
+                and not all(os.access(self.on_src(rel), os.R_OK) for rel in rels):
+            self.stop_deleting()
+
+    # ---- afterwards
+
+    def restore_times(self):
+        """A pass changes the time of the folder it writes into. Without the old
+        one back, the next run would report the folder as changed."""
+        if self.dry or not self.keep_times:
+            return
+        for folder, times in self.times.items():
+            if not folder and not self.contents:
+                continue                           # DST itself, which is not part of the job then
+            try:
+                fd = walk_down(self.base, folder)
+            except OSError:
+                continue
+            try:
+                os.utime(fd, ns=times)
+            except OSError:
+                pass                               # somebody else's folder
+            finally:
+                os.close(fd)
+
+
+def run(argv, prefix=None, rename=None, stdin=None, folders=True):
+    """Runs rsync and passes its output on. Itemized paths get `prefix` (a pass
+    over a folder) or become `rename` (a single file), folders are left out on
+    request. Returns the exit code and the remarks in the output that matter here."""
+    proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE)
+    remarks = set()
+    buf = b""
+    try:
+        while True:
+            chunk = proc.stdout.read1(65536)
+            buf += chunk
+            lines = re.split(rb"([\r\n])", buf)
+            if chunk:
+                buf = lines.pop()                  # incomplete
+            else:
+                lines.append(b"")
+            for line, end in zip(lines[::2], lines[1::2]):
+                if line == IO_ERROR_LINE:
+                    remarks.add(line)
+                line = rewrite(line, prefix, rename) if folders or line[1:2] != b"d" or not ITEM_RE.match(line) else None
+                if line is not None and (line or end):
+                    out(line + end)
+            if not chunk:
+                return proc.wait(), remarks
+    except BaseException:
+        proc.terminate()
+        proc.wait()
+        raise
+
+
+def rewrite(line, prefix, rename):
+    if prefix is None and rename is None:
+        return line
+    if CREATED_RE.match(line):
+        return None                                # says where a pass starts, nothing about the job
+    m = ITEM_RE.match(line) or rename is None and (DELETING_RE.match(line) or PINNED_RE.match(line))
+    if not m:
+        return line
+    path = m.group(2)
+    if rename is not None:
+        path = rename
+    elif prefix and not path.startswith(b"/"):     # one that does is in the backup dir
+        path = prefix + b"/" + (b"" if path in (b"./", b".") else path)
+    return m.group(1) + path
+
+
+class Stopped(BaseException):
+    """SIGTERM: the plugin's Stop button."""
+
+
+STOPPING = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def stop(signum, frame):
+    for other in STOPPING:                         # once is enough, the rest is cleaning up
+        signal.signal(other, signal.SIG_IGN)
+    raise Stopped()
+
+
+def is_remote(path):
+    """As rsync sees it: host:path and rsync://, a colon after a slash is local."""
+    return ":" in path.split("/", 1)[0]
+
+
+def main():
+    argv = sys.argv[1:]
+    if len(argv) < 2 or argv[0] not in ("to", "from") or "--" not in argv:
+        note("usage: safenames.py to|from rsync [OPTIONS...] -- SRC DST")
+        return 1
+    direction, rsync, end = argv[0], argv[1], argv.index("--")
+    paths = argv[end + 1:]
+    if len(paths) != 2 or not all(paths):
+        note("needs exactly one source and one destination")
+        return 1
+    if any(map(is_remote, paths)):
+        note("works with local folders and drives only")
+        return 1
+    sys.setrecursionlimit(20000)                   # a path has at most 2048 folders
+    for signum in STOPPING:
+        signal.signal(signum, stop)
+    scratch = Scratch()
+    try:
+        return Job(direction, rsync, Options(argv[2:end]), *paths, scratch).run()
+    except Refused as err:
+        note(str(err))
+        return 1
+    except FileNotFoundError as err:
+        if err.filename != rsync:
+            raise
+        note("cannot run %s: %s" % (rsync, reason(err)))
+        return 127
+    except Stopped:
+        return 20
+    finally:
+        scratch.remove()
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(20)
+    sys.exit(main())

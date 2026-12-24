@@ -8,15 +8,20 @@ import qs.Ui
 import "Options.js" as Options
 
 // Log tab: live progress of the running job, the itemised changes filtered by
-// kind, and rsync's own messages. The two models are filled by the panel while
-// output streams in, so they are handed in rather than owned here.
+// kind, and rsync's own messages. The two models belong to the widget with the
+// run, which fills them while output streams in.
 
 Item {
   id: logPage
 
   required property var panel
-  required property var itemModel
-  required property var logModel
+  // the widget whose run this is about, perhaps the one on another monitor
+  readonly property var run: panel.view
+  readonly property var itemModel: run.changedItems
+  readonly property var logModel: run.messages
+  // rsync counts the bytes it copies, so a run that finds most files in place
+  // ends far below 100
+  readonly property int percent: !run.running && run.lastStatus === "ok" ? 100 : run.shownPercent
   anchors.fill: parent
   property string kindFilter: ""
 
@@ -27,7 +32,7 @@ Item {
 
     Text {
       textFormat: Text.PlainText
-      visible: !panel.current
+      visible: !run.current
       width: parent.width
       wrapMode: Text.WordWrap
       text: "Nothing has run yet in this session. Start a dry run from the Job tab to preview what would change."
@@ -37,7 +42,7 @@ Item {
     }
 
     Item {
-      visible: !!panel.current
+      visible: !!run.current
       width: parent.width
       implicitHeight: Math.max(logTitle.implicitHeight, stopButton.height)
       Column {
@@ -48,7 +53,7 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           elide: Text.ElideMiddle
-          text: panel.current ? panel.historyTitle(panel.current) : ""
+          text: run.current ? panel.historyTitle(run.current) : ""
           color: panel.fg
           font.family: panel.ff
           font.pixelSize: Style.font.body
@@ -59,23 +64,20 @@ Item {
           width: parent.width
           elide: Text.ElideRight
           text: {
-            if (panel.running) {
-              var head = panel.current.dry ? "Dry run · nothing is changed" : "Running"
-              return head + " · " + panel.runDetail("rate")
+            if (run.running) {
+              var head = run.current.dry ? "Dry run · nothing is changed" : "Running"
+              return head + " · " + run.runDetail("rate")
             }
-            if (!panel.lastStatus) return ""
-            var done = panel.lastStatus === "ok"
-              ? panel.icons.check + "  " + (panel.current.dry ? "Dry run finished" : "Sync finished")
-              : panel.lastStatus === "stopped" ? "Stopped" + (panel.stuckAfterStop ? " · rsync is still waiting for the drive" : "")
-              : Options.exitText(panel.lastExit) + " (code " + panel.lastExit + ")" + (panel.current.dry ? " · dry run" : "")
-            var parts = [done]
-            if (panel.lastStatus === "ok" || panel.lastStatus === "partial")
-              parts.push(panel.itemTotal === 1 ? "1 change" : panel.itemTotal + " changes")
-            if (panel.runEnd) parts.push(panel.duration(panel.runEnd - panel.current.start))
+            if (!run.lastStatus) return ""
+            var parts = [(run.lastStatus === "ok" ? panel.icons.check + "  " : "") + Options.resultText(run.lastStatus, run.lastExit, run.current.dry)]
+            if (run.lastStatus === "stopped" && run.stuckAfterStop) parts.push("rsync is still waiting for the drive")
+            if (run.lastStatus === "ok" || run.lastStatus === "partial")
+              parts.push(run.itemTotal === 1 ? "1 change" : run.itemTotal + " changes")
+            if (run.runEnd) parts.push(panel.duration(run.runEnd - run.current.start))
             return parts.join(" · ")
           }
-          color: panel.lastStatus === "failed" ? Commons.Color.urgent : panel.lastStatus === "ok" ? panel.fg : panel.dim
-          font.bold: panel.lastStatus === "ok"
+          color: run.lastStatus === "failed" ? Commons.Color.urgent : run.lastStatus === "ok" ? panel.fg : panel.dim
+          font.bold: run.lastStatus === "ok"
           font.family: panel.ff
           font.pixelSize: Style.font.caption
         }
@@ -84,18 +86,18 @@ Item {
         id: stopButton
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: panel.running ? "Stop" : "Back to job"
-        iconText: panel.running ? panel.icons.stop : ""
+        text: run.running ? "Stop" : "Back to job"
+        iconText: run.running ? panel.icons.stop : ""
         bordered: true
-        foreground: panel.running ? Commons.Color.urgent : panel.fg
+        foreground: run.running ? Commons.Color.urgent : panel.fg
         fontFamily: panel.ff
-        onClicked: panel.running ? panel.stopRun() : (panel.tab = "job")
+        onClicked: run.running ? run.stopRun() : (panel.tab = "job")
       }
     }
 
     // progress bar
     Item {
-      visible: !!panel.current
+      visible: !!run.current
       width: parent.width
       height: Style.space(8)
       Rectangle {
@@ -106,28 +108,30 @@ Item {
       Rectangle {
         height: parent.height
         radius: height / 2
-        width: parent.width * (panel.running ? panel.shownPercent / 100 : (panel.lastStatus === "ok" ? 1 : panel.shownPercent / 100))
-        color: panel.lastStatus === "failed" ? Commons.Color.urgent : panel.fg
+        width: parent.width * logPage.percent / 100
+        color: run.lastStatus === "failed" ? Commons.Color.urgent : panel.fg
         Behavior on width { NumberAnimation { duration: 200 } }
       }
     }
 
     Text {
-      visible: !!panel.current && (panel.progress !== null || panel.stats.files !== undefined)
+      visible: !!run.current && (run.progress !== null || run.stats.files !== undefined)
       width: parent.width
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
       text: {
         var parts = []
-        var dry = panel.current && panel.current.dry
-        if (panel.progress) parts.push(panel.shownPercent + "%")
-        if (panel.progress && !dry) parts.push(panel.progress.bytes + " bytes")
-        if (panel.progress && panel.progress.total > 0) parts.push((panel.progress.total - panel.progress.toCheck) + " / " + panel.progress.total + " files checked")
-        if (panel.scan && panel.scan.rate) parts.push(panel.scan.rate + " files/s")
-        if (panel.stats.files !== undefined) parts.push(panel.stats.files + " files in source")
-        if (panel.stats.transferredSize) parts.push(panel.stats.transferredSize + " bytes transferred")
-        if (panel.stats.rate) parts.push(panel.stats.rate + " bytes/s")
-        if (panel.notDeleted) parts.push(panel.notDeleted + " folders not removed")
+        // A dry run copies nothing: no rate, and what rsync calls transferred
+        // is what there would be to copy.
+        var dry = run.current && run.current.dry
+        if (run.progress && (run.running || !dry)) parts.push(logPage.percent + "%")
+        if (run.progress && !dry) parts.push(run.progress.bytes + " bytes")
+        if (run.progress && run.progress.total > 0) parts.push((run.progress.total - run.progress.toCheck) + " / " + run.progress.total + " files checked")
+        if (run.scan && run.scan.rate) parts.push(run.scan.rate + " files/s")
+        if (run.stats.files !== undefined) parts.push(run.stats.files + " files in source")
+        if (run.stats.transferredSize) parts.push(run.stats.transferredSize + (dry ? " bytes to copy" : " bytes transferred"))
+        if (run.stats.rate && !dry) parts.push(run.stats.rate + " bytes/s")
+        if (run.notDeleted) parts.push(run.notDeleted + (run.notDeleted === 1 ? " folder" : " folders") + " not removed")
         return parts.join(" · ")
       }
       color: panel.dim
@@ -136,31 +140,31 @@ Item {
     }
 
     ButtonGroup {
-      visible: !!panel.current
+      visible: !!run.current
       focusable: false
       foreground: panel.fg
       fontFamily: panel.ff
       fontSize: Style.font.caption
       value: logPage.kindFilter
       options: [
-        { value: "", label: "All " + panel.itemTotal },
-        { value: "new", label: "New " + (panel.counts["new"] || 0) },
-        { value: "update", label: "Updated " + (panel.counts.update || 0) },
-        { value: "delete", label: "Deleted " + (panel.counts["delete"] || 0) },
-        { value: "attr", label: "Attributes " + (panel.counts.attr || 0) },
+        { value: "", label: "All " + run.itemTotal },
+        { value: "new", label: "New " + (run.counts["new"] || 0) },
+        { value: "update", label: "Updated " + (run.counts.update || 0) },
+        { value: "delete", label: "Deleted " + (run.counts["delete"] || 0) },
+        { value: "attr", label: "Attributes " + (run.counts.attr || 0) },
         { value: "messages", label: "Messages " + logModel.count }
       ]
       onChanged: function(v) { logPage.kindFilter = v }
     }
 
     Text {
-      readonly property int total: logPage.kindFilter === "" ? panel.itemTotal : (panel.counts[logPage.kindFilter] || 0)
-      readonly property int shown: logPage.kindFilter === "" ? itemModel.count : Math.min(total, panel.itemsPerKind)
-      visible: !!panel.current && logPage.kindFilter !== "messages" && total > shown
+      readonly property int total: logPage.kindFilter === "" ? run.itemTotal : (run.counts[logPage.kindFilter] || 0)
+      readonly property int shown: logPage.kindFilter === "" ? itemModel.count : Math.min(total, run.itemsPerKind)
+      visible: !!run.current && logPage.kindFilter !== "messages" && total > shown
       width: parent.width
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
-      text: "Showing " + shown + " of " + total + (logPage.kindFilter === "" ? " (up to " + panel.itemsPerKind + " per kind)" : "")
+      text: "Showing " + shown + " of " + total + (logPage.kindFilter === "" ? " (up to " + run.itemsPerKind + " per kind)" : "")
       color: panel.dim
       font.family: panel.ff
       font.pixelSize: Style.font.caption
@@ -175,11 +179,11 @@ Item {
     anchors.right: parent.right
     anchors.bottom: parent.bottom
     clip: true
-    visible: !!panel.current
+    visible: !!run.current
     boundsBehavior: Flickable.StopAtBounds
     model: logPage.kindFilter === "messages" ? logModel : itemModel
     QQC.ScrollBar.vertical: QQC.ScrollBar {}
-    onCountChanged: if (panel.running && logPage.kindFilter === "messages") positionViewAtEnd()
+    onCountChanged: if (run.running && logPage.kindFilter === "messages") positionViewAtEnd()
 
     delegate: Item {
       required property var model
@@ -205,8 +209,9 @@ Item {
     Text {
       textFormat: Text.PlainText
       anchors.centerIn: parent
-      visible: itemList.count === 0 && !panel.running && panel.lastStatus !== ""
-      text: logPage.kindFilter === "messages" ? "No messages" : "No changes: source and destination are in sync"
+      visible: itemList.count === 0 && !run.running && run.lastStatus !== ""
+      text: logPage.kindFilter === "messages" ? "No messages"
+        : run.lastStatus === "ok" ? "No changes: source and destination are in sync" : "No changes were made"
       color: panel.dim
       font.family: panel.ff
       font.pixelSize: Style.font.body

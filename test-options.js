@@ -44,6 +44,12 @@ test("every value type", () => {
 test("rsh composition quotes identity", () => {
   const r = O.buildArgs(job({ sshPort: 2222, sshIdentity: "/home/u/my key" }), "ssh")
   assert.deepStrictEqual(Array.from(r.argv), ["--rsh=ssh -p 2222 -i '/home/u/my key'"])
+  // rsync knows no backslash here, so an apostrophe needs the other quotes
+  const rsh = path => O.buildArgs(job({ sshIdentity: path }, { dst: "nas:b" }))
+  assert.deepStrictEqual(Array.from(rsh("/home/u/it's a key").argv), [`--rsh=ssh -i "/home/u/it's a key"`])
+  assert.deepStrictEqual(Array.from(rsh('/home/u/"key"').argv), [`--rsh=ssh -i '/home/u/"key"'`])
+  assert.strictEqual(rsh("/home/u/it's a key").errors.length, 0)
+  assert(rsh(`/home/u/it's a "key"`).errors.some(x => /SSH identity file/.test(x)))
 })
 
 test("filters and extra args", () => {
@@ -132,7 +138,9 @@ test("safety: deleting into /, home, remote home, source inside destination", ()
   assert(O.buildArgs(job({}, { src: "/a/", dst: "/a/b" })).warnings.some(x => /inside the source/.test(x)))
   assert(e({}, { src: "-oProxyCommand=x:y" }).some(x => /start with/.test(x)))
   assert(e({ deleteMode: "bogus" }).some(x => /unknown value/.test(x)))
-  assert.deepStrictEqual(Array.from(O.destructiveFlags(["-a", "--del", "--remove-source-files", "--delete-excluded", "--deleted", "--remove-sent-files"])), ["--del", "--remove-source-files", "--delete-excluded", "--remove-sent-files"])
+  assert.deepStrictEqual(Array.from(O.destructiveFlags(["-a", "--del", "--remove-source-files", "--delete-excluded", "--deleted", "--remove-sent-files", "--forceful"])), ["--del", "--remove-source-files", "--delete-excluded", "--remove-sent-files"])
+  // whole folders in the way of a file, and the disk behind a device file
+  assert.deepStrictEqual(Array.from(O.destructiveFlags(O.buildArgs(job({ archive: true, force: true, writeDevices: true })).argv)), ["--write-devices", "--force"])
   // folders containing home, system folders, relative paths, other users' remote homes
   assert(e({ archive: true, delete: true }, { dst: "/home" }).some(x => /Refusing/.test(x)))
   assert(e({ archive: true, delete: true }, { dst: "/home/me/../me/" }).some(x => /Refusing/.test(x)))
@@ -147,6 +155,104 @@ test("safety: deleting into /, home, remote home, source inside destination", ()
   // --delete-missing-args deletes on the receiver too
   assert(e({ archive: true, deleteMissingArgs: true }, { dst: "/home/me/" }).some(x => /Refusing to delete/.test(x)))
   assert(O.deletesOnReceiver(["--delete-missing-args"]))
+  // the folders of the running session: a share in them is fine, their parents are not
+  for (const p of ["/run/user", "/run/user/1000", "/run/user/1000/gvfs/", "/run/user/1000/doc"])
+    assert(e({ archive: true, delete: true }, { dst: p }).some(x => /Refusing/.test(x)), p)
+  assert.deepStrictEqual(Array.from(e({ archive: true, delete: true }, { dst: "/run/user/1000/gvfs/smb-share:server=nas,share=b/x" })), [])
+})
+
+test("move: not into itself", () => {
+  const e = (src, dst, extra) => Array.from(O.buildArgs(job({ archive: true, removeSourceFiles: true }, Object.assign({ src, dst }, extra))).errors)
+  assert.deepStrictEqual(e("/data/in/", "/data/out"), [])
+  assert.deepStrictEqual(e("/data/in", "/data/out"), [])
+  // every run would find the moved files again, one folder further down
+  assert(e("/data/", "/data/sorted").some(x => /one folder deeper/.test(x)))
+  assert(e("/data", "/data/sorted").some(x => /one folder deeper/.test(x)))
+  assert(e("/data/./x/..//", "/data/sorted/").some(x => /one folder deeper/.test(x)))
+  assert(!e("/data/", "/data2/sorted").length)
+  // unless a rule keeps the destination out of it
+  const but = (src, ...patterns) => e(src, "/data/sorted/new", { filters: patterns.map(p => p === "!" ? { type: "clear", pattern: "" } : { type: "exclude", pattern: p }) }).length === 0
+  assert(but("/data/", "/sorted") && but("/data/", "/sorted/") && but("/data/", "sorted/new") && but("/data", "/data/sorted") && but("/data", "sorted"))
+  assert(!but("/data/", "/sort") && !but("/data/", "/new") && !but("/data", "/sorted") && !but("/data/", "sort*") && !but("/data/", "/sorted", "!"))
+  assert(but("/data/", "!", "/sorted"))
+  // already where it is meant to go
+  assert(e("/data/in", "/data").some(x => /already in the destination/.test(x)))
+  assert(e("/in", "/").some(x => /already in the destination/.test(x)))
+  assert(!e("/data/in/", "/data").length)
+  assert(!e("/data/in", "/data", { extra: "--files-from=/list" }).length)
+  // the same folder in another spelling
+  assert(e("/data/in/", "/data/x/../in").some(x => /are the same/.test(x)))
+  // copying there is unusual, but nothing piles up with an exclude rule in Extra arguments
+  assert(!O.buildArgs(job({ archive: true }, { src: "/data/", dst: "/data/sorted" })).errors.length)
+})
+
+test("backups inside the destination are protected from deleting", () => {
+  const rules = (opts, extra) => Array.from(O.buildArgs(job(Object.assign({ archive: true, delete: true, backup: true }, opts), extra)).argv).filter(a => /^--filter=P /.test(a)).map(a => a.slice(11))
+  const date = "[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]_[0-9]*"
+  assert.deepStrictEqual(rules({ backupDir: ".old/{date}" }), ["/.old", "/.old/" + date])
+  assert.deepStrictEqual(rules({ backupDir: "/b/old/./x/" }), ["/old", "/old/x"])
+  assert.deepStrictEqual(rules({ backupDir: "a[1]/b\\c/{date}/d" }), ["/a\\[1]", "/a\\[1]/b\\\\c", "/a\\[1]/b\\\\c/" + date, "/a\\[1]/b\\\\c/" + date + "/d"])
+  // without a wildcard rsync takes a backslash as it is
+  assert.deepStrictEqual(rules({ backupDir: "b\\c" }), ["/b\\c"])
+  // outside, or nothing deletes: no rule needed
+  assert.deepStrictEqual(rules({ backupDir: "/old" }), [])
+  assert.deepStrictEqual(rules({ backupDir: "../old" }), [])
+  assert.deepStrictEqual(rules({ backupDir: ".old", delete: false }), [])
+  assert.deepStrictEqual(rules({}), [])
+  // on a server, by ssh and by daemon
+  assert.deepStrictEqual(rules({ backupDir: ".old" }, { dst: "nas:b" }), ["/.old"])
+  assert.deepStrictEqual(rules({ backupDir: "/srv/b/old" }, { dst: "nas:/srv/b" }), ["/old"])
+  assert.deepStrictEqual(rules({ backupDir: "/srv/b/old" }, { dst: "nas:b" }), [])
+  assert.deepStrictEqual(rules({ backupDir: "/b/old" }, { dst: "rsync://nas/module/b/" }), ["/old"])
+  assert.deepStrictEqual(rules({ backupDir: "/old" }, { dst: "nas::module" }), ["/old"])
+  // also when typed as extra arguments
+  assert.deepStrictEqual(rules({ backup: false, delete: false }, { extra: "--del --backup-dir=.old" }), ["/.old"])
+  assert.deepStrictEqual(rules({ backup: false }, { extra: "--backup-dir .old" }), ["/.old"])
+  // the first rule that matches counts, and "clear" forgets those before it
+  const order = (filters, extra) => Array.from(O.buildArgs(job({ archive: true, delete: true, backup: true, backupDir: "old" }, { filters, extra })).argv).slice(4)
+  assert.deepStrictEqual(order([{ type: "include", pattern: "*/" }, { type: "exclude", pattern: "*" }]), ["--filter=P /old", "--include=*/", "--exclude=*"])
+  assert.deepStrictEqual(order([{ type: "include", pattern: "a" }, { type: "clear" }, { type: "exclude", pattern: "b" }]), ["--include=a", "--filter=clear", "--filter=P /old", "--exclude=b"])
+  assert.deepStrictEqual(order([], "-f ! -F"), ["-f", "!", "--filter=P /old", "-F"])
+  assert.deepStrictEqual(order([], ""), ["--filter=P /old"])
+})
+
+test("a run gets the date, the rules stand for all dates", () => {
+  const now = new Date(2026, 0, 2, 3, 4, 5).getTime()
+  const argv = Array.from(O.runArgs(job({ archive: true, delete: true, backup: true, backupDir: "old/{date}" }), "ssh", false, now).argv)
+  assert(argv.includes("--backup-dir=old/2026-01-02_030405"), argv.join(" "))
+  const rule = argv.find(a => /^--filter=P .*\[/.test(a)).slice("--filter=P /old/".length)
+  const glob = new RegExp("^" + rule.replace(/\*/g, ".*") + "$")
+  // folders from before 1.0.6 have no seconds
+  assert(glob.test("2026-01-02_030405") && glob.test("2026-01-02_0304") && !glob.test("holiday"))
+})
+
+test("paths on this computer may start with ~", () => {
+  const argv = (opts, extra) => Array.from(O.buildArgs(Object.assign(job(opts, extra), { home: "/home/me" })).argv)
+  assert.deepStrictEqual(argv({ excludeFrom: "~/list", logFile: "~/log", linkDest: "~/a\n~/b\n../c" }),
+    ["--link-dest=/home/me/a", "--link-dest=/home/me/b", "--link-dest=../c", "--exclude-from=/home/me/list", "--log-file=/home/me/log"])
+  // on a server it is the home folder there, and "~" may be in the middle of a name
+  assert.deepStrictEqual(argv({ excludeFrom: "~/list", tempDir: "~/tmp", backupDir: "~/old" }, { dst: "nas:b" }),
+    ["--temp-dir=~/tmp", "--backup-dir=~/old", "--exclude-from=/home/me/list"])
+  assert.deepStrictEqual(argv({ tempDir: "~me/tmp", partialDir: "a~/b" }), ["--partial-dir=a~/b", "--temp-dir=~me/tmp"])
+  // text options are no paths
+  assert.deepStrictEqual(argv({ suffix: "~", outFormat: "~/%n" }), ["--suffix=~", "--out-format=~/%n"])
+})
+
+test("--from0 comes before the lists it is meant for", () => {
+  const argv = opts => Array.from(O.buildArgs(job(Object.assign({ archive: true }, opts))).argv)
+  assert.deepStrictEqual(argv({ from0: true, filesFrom: "/list", excludeFrom: "/ex" }), ["--from0", "--archive", "--exclude-from=/ex", "--files-from=/list"])
+})
+
+test("what the log says at the end", () => {
+  assert.strictEqual(O.resultText("ok", 0, false), "Sync finished")
+  assert.strictEqual(O.resultText("ok", 0, true), "Dry run finished")
+  assert.strictEqual(O.resultText("stopped", 20, false), "Stopped")
+  // rsync's own word for a folder it could not remove is "Success"
+  assert(/not everything could be removed/.test(O.resultText("partial", 0, false)))
+  assert(/\(code 23\)$/.test(O.resultText("failed", 23, false)))
+  assert(/\(code 23\) · dry run$/.test(O.resultText("failed", 23, true)))
+  assert.strictEqual(O.resultText("failed", 137, false), "Ended by signal 9")
+  assert.strictEqual(O.resultText("failed", 77, false), "Exit code 77")
 })
 
 test("safety: Move protects the source the way --delete protects the destination", () => {
@@ -321,10 +427,16 @@ test("safe file names: limits and file system detection", () => {
   assert.strictEqual(e({}).length, 0)
   assert(e({}, { dst: "nas:/backup" }).some(x => /local folders/.test(x)))
   assert(e({ linkDest: "/snap" }).some(x => /Link dest/.test(x)))
-  assert(e({ backupDir: "old" }).some(x => /absolute Backup dir/.test(x)))
+  assert.strictEqual(e({ backup: true, backupDir: "old" }).length, 0)
   // -K keeps a symlinked folder on the receiver, which the clean-up pass of
   // safe names refuses to enter: rejected here instead of failing every run
   assert(e({ keepDirlinks: true }).some(x => /Keep receiver dir symlinks/.test(x)))
+  assert(e({ iconv: "utf8,iso88591" }).some(x => /Charset conversion/.test(x)))
+  // typed as extra arguments they are no less in the way
+  for (const extra of ["--relative", "-aR", "-vKn", "--link-dest=/snap", "--files-from /list"])
+    assert(e({}, { extra }).some(x => /can't be combined/.test(x)), extra)
+  for (const extra of ["--exclude='-R*'", "-f '- R*'", "-e 'ssh -R x'", "-essh\\ -R", "-T/tmp/R", "--no-relatives"])
+    assert.deepStrictEqual(Array.from(e({}, { extra })), [], extra)
   assert(!O.buildArgs(job({ safeNames: true })).argv.some(a => a === ""))
   const mounts = L.parseLsblk(JSON.stringify({ blockdevices: [{ path: "/dev/sdb1", uuid: "6AA1", fstype: "exfat", mountpoints: ["/run/media/me"], hotplug: true }] }))
   assert.strictEqual(L.limitedFs("/run/media/me/x", mounts, "/home/me"), "exFAT")
@@ -366,6 +478,22 @@ test("presets match in any key order, as Qt's JSON.stringify leaves it", () => {
     const opts = sorted(Object.assign({ partial: true, safeNames: limited }, Q.presetOpts(p, limited)))
     assert.deepStrictEqual(JSON.parse(JSON.stringify(Q.matchPreset(opts))), { id: p.id, limitedFs: limited }, p.id + (limited ? " on FAT/exFAT" : ""))
   }
+})
+
+test("the output of rsync 3.5.2 and numbers in other locales", () => {
+  const plain = x => JSON.parse(JSON.stringify(x))
+  const p = l => plain(O.parseProgress(l))
+  assert.deepStrictEqual(p("      3,000,000B 100%    297MB/s    0:00:06 (xfr#1, to-chk=3/9)"),
+                         { bytes: "3,000,000", percent: 100, speed: "297MB/s", eta: "0:00:06", transferred: 1, toCheck: 3, total: 9 })
+  assert.strictEqual(p("         32.0KiB   1%       0B/s    0:00:00  ").bytes, "32.0Ki")
+  assert.strictEqual(p("        2.86MiB  48%    283MiB/s    0:00:00 (xfr#1, ir-chk=0/2)").speed, "283MiB/s")
+  assert.strictEqual(p("         32,768   1%    0.00kB/s  ??:??:??  ").percent, 1)
+  assert.strictEqual(p("      3.000.000 100%  707,44MB/s    0:00:00 (xfr#1, to-chk=0/2)").bytes, "3.000.000")
+  const stats = {}
+  assert(O.parseStat("Number of files: 1.234 (reg: 1.200, dir: 34)", stats) && O.parseStat("Total transferred file size: 2.86Mi bytes", stats))
+  assert(O.parseStat("sent 2.86Mi bytes  received 62 bytes  5.72Mi bytes/sec", stats))
+  assert.deepStrictEqual(plain(stats), { files: 1234, transferredSize: "2.86Mi", sent: "2.86Mi", received: "62", rate: "5.72Mi" })
+  assert.strictEqual(O.parseProgress("100% of the files"), null)
 })
 
 test("dry run progress comes from the file counter, not the bytes", () => {

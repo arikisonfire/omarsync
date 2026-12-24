@@ -174,6 +174,7 @@ Item {
   Component {
     id: choiceControl
     Dropdown {
+      id: choice
       showLabel: false
       width: root.controlWidth
       foreground: root.foreground
@@ -183,7 +184,11 @@ Item {
         var label = c === "" ? "Default" : (root.def.key === "ipVersion" ? "IPv" + c : c)
         return { value: c, label: label }
       })
-      onChanged: function(v) { root.edited(v) }
+      onChanged: function(v) {
+        root.edited(v)
+        // a pick sets the value itself, which ends the binding above
+        choice.value = Qt.binding(function() { return String(root.value || "") })
+      }
     }
   }
 

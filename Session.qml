@@ -26,6 +26,9 @@ Item {
   signal keyringUsed(string kind, string keyFile)
   signal finished(int exitCode, bool stopped)
 
+  // Longer lines are cut. A server or a broken remote shell may send any amount
+  // of text without a line break, and all of it would pile up in the shell.
+  readonly property int maxLine: 65536
   property string _outBuf: ""
   property string _errBuf: ""
 
@@ -52,23 +55,31 @@ Item {
   }
 
   function _drainOut(chunk, flush) {
-    var buf = _outBuf + chunk
     var re = /[\r\n]/g
     var last = 0, m
-    while ((m = re.exec(buf)) !== null) {
-      root.stdoutLine(buf.slice(last, m.index), m[0] === "\r")
+    while ((m = re.exec(chunk)) !== null) {
+      root.stdoutLine((_outBuf + chunk.slice(last, m.index)).slice(0, maxLine), m[0] === "\r")
+      _outBuf = ""
       last = m.index + 1
     }
-    _outBuf = buf.slice(last)
+    _outBuf = (_outBuf + chunk.slice(last)).slice(0, maxLine)
     if (flush && _outBuf !== "") { root.stdoutLine(_outBuf, false); _outBuf = "" }
   }
 
   function _drainErr(chunk, flush) {
-    var buf = _errBuf + chunk
-    var parts = buf.split("\n")
-    _errBuf = parts.pop()
+    var parts = (_errBuf + chunk).split("\n")
+    _errBuf = _cutErr(parts.pop())
     if (flush && _errBuf !== "") { parts.push(_errBuf); _errBuf = "" }
-    for (var i = 0; i < parts.length; i++) _handleErr(parts[i].replace(/\r$/, ""))
+    for (var i = 0; i < parts.length; i++) _handleErr(_cutErr(parts[i]).replace(/\r$/, ""))
+  }
+
+  // A control line (less than 4 KiB) can follow at the very end of such a line,
+  // see _handleErr: that part stays.
+  function _cutErr(line) {
+    if (line.length <= maxLine) return line
+    var at = line.lastIndexOf("\x1e")
+    var tail = at >= 0 && line.length - at <= 8192 ? line.slice(at) : ""
+    return line.slice(0, maxLine - tail.length) + tail
   }
 
   function _handleErr(line) {

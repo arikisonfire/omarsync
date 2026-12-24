@@ -92,11 +92,13 @@ test("summary says what happens to skipped files at the destination", () => {
 test("safety copy: backup dir, protecting filter, dated run folder", () => {
   const j = apply(job(O.presetOpts(preset("mirror"), false)), "safetyCopy", true)
   assert(j.filters.some(f => f.type === "exclude" && f.pattern === "/.rsync-backup/"))
-  const argv = Array.from(O.runArgs(j, "ssh", false, new Date(2026, 8, 17, 9, 5).getTime()).argv)
-  assert(argv.includes("--backup-dir=.rsync-backup/2026-09-17_0905"), argv.join(" "))
+  const argv = Array.from(O.runArgs(j, "ssh", false, new Date(2026, 8, 17, 9, 5, 7).getTime()).argv)
+  assert(argv.includes("--backup-dir=.rsync-backup/2026-09-17_090507"), argv.join(" "))
   assert(argv.includes("--backup"))
   assert(argv.includes("--exclude=/.rsync-backup/"))
-  assert(O.buildArgs(Object.assign({}, j, { opts: Object.assign({}, j.opts, { deleteExcluded: true }) })).warnings.some(w => /removes the backups/.test(w)))
+  // the exclude rule alone would not keep them with Delete excluded
+  assert(argv.indexOf("--filter=P /.rsync-backup") > 0 && argv.indexOf("--filter=P /.rsync-backup") < argv.indexOf("--exclude=/.rsync-backup/"))
+  assert.strictEqual(E.read(j).safetyCopy, true)
 })
 
 test("expert-only settings are listed and survive answers", () => {

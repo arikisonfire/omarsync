@@ -10,7 +10,8 @@ import qs.Ui
 BorderSurface {
   id: promptCard
 
-  required property var panel
+  required property var panel          // the widget whose run asks
+  required property bool open          // whether the popup this card is in is open
   height: visible ? promptColumn.implicitHeight + Style.spacing.huge * 2 : 0
   radius: Style.cornerRadius
   color: Style.selectedFillFor(panel.fg, Commons.Color.accent)
@@ -27,7 +28,7 @@ BorderSurface {
     secretField.text = ""
     revealButton.revealed = false
     rememberSwitch.checked = false
-    if (promptId && panel.opened && type !== "hostkey" && type !== "confirm")
+    if (promptId && promptCard.open && type !== "hostkey" && type !== "confirm")
       Qt.callLater(function() { secretField.forceActiveFocus() })
   }
 

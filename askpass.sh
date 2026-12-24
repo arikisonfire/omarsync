@@ -24,7 +24,8 @@ umask 077
 
 readonly MARK=$'\x1e'
 readonly APP=omarchy-rsync
-readonly COLLECTION=login
+# the login keyring; newer versions of secret-tool insist on the full path
+readonly COLLECTION=/org/freedesktop/secrets/collection/login
 readonly TARGET_RE='^[A-Za-z0-9._%+-]{1,64}@[][A-Za-z0-9._:%-]{1,190}$'
 # a private key file as ssh names it in its prompt (at most 100 characters)
 readonly KEYFILE_RE=$'^/[^\'\n]{1,99}$'
@@ -38,6 +39,25 @@ die() { printf '%s\n' "askpass: $1" >&2; exit "${2:-1}"; }
 
 # A locked keyring asks for its password in a dialog: don't wait forever.
 lookup() { timeout 60 secret-tool lookup app "$APP" "$@" 2>/dev/null; }
+
+# Whether a secret is saved: 0 yes, 1 no, 2 the keyring doesn't say. Unlike
+# "lookup" this never opens that dialog, nobody has asked for the secret yet.
+saved() {
+  local found
+  found=$(timeout 10 secret-tool search app "$APP" "$@" 2>/dev/null) || return 2
+  [[ -n $found ]]
+}
+
+# "clear" leaves alone what is in a locked keyring, so look whether it is gone.
+forget() {
+  secret-tool clear app "$APP" "$@" 2>/dev/null
+  if saved "$@"; then
+    lookup "$@" >/dev/null          # opens the dialog
+    secret-tool clear app "$APP" "$@" 2>/dev/null
+  fi
+  saved "$@"
+  [[ $? == 1 ]]
+}
 
 valid_dir() {
   local d=${1-}
@@ -226,12 +246,12 @@ cmd_store() {
 
 cmd_forget() {
   valid_target "${1-}" || die "invalid target"
-  secret-tool clear app "$APP" target "$1"
+  forget target "$1" || die "still in the keyring"
 }
 
 cmd_has() {
   valid_target "${1-}" || exit 1
-  [[ -n $(lookup target "$1") ]]
+  saved target "$1"
 }
 
 # Exit 2: the passphrase doesn't unlock the key, nothing is stored.
@@ -244,17 +264,17 @@ cmd_store_key() {
   printf '%s\n' "$secret" | env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_ASKPASS SSH_ASKPASS_REQUIRE=never \
     setsid -w ssh-keygen -y -f "$keyfile" >/dev/null 2>&1 || die "wrong passphrase" 2
   printf '%s' "$secret" | secret-tool store --collection="$COLLECTION" --label="rsync (Omarchy): key $keyfile" \
-    app "$APP" keyfile "$keyfile"
+    app "$APP" keyfile "$keyfile" || die "could not store it"
 }
 
 cmd_forget_key() {
   valid_keyfile "${1-}" || die "invalid key file"
-  secret-tool clear app "$APP" keyfile "$1"
+  forget keyfile "$1" || die "still in the keyring"
 }
 
 cmd_has_key() {
   valid_keyfile "${1-}" || exit 1
-  [[ -n $(lookup keyfile "$1") ]]
+  saved keyfile "$1"
 }
 
 # ssh passes the prompt as the only argument; the session directory in the

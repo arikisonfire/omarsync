@@ -46,11 +46,15 @@ Flickable {
       font.pixelSize: Style.font.caption
     }
 
+    // Every key stroke replaces the list of rules. With the list itself as the
+    // model that would build the rows anew, and the field being typed in with
+    // them: it would lose the cursor after the first character.
     Repeater {
-      model: panel.job.filters
+      model: panel.job.filters.length
       Row {
-        required property var modelData
+        id: ruleRow
         required property int index
+        readonly property var rule: panel.job.filters[index] || ({})
         width: filtersColumn.width
         spacing: Style.spacing.md
         Dropdown {
@@ -59,17 +63,21 @@ Flickable {
           width: Style.space(120)
           foreground: panel.fg
           fontFamily: panel.ff
-          value: modelData.type
+          value: String(ruleRow.rule.type || "")
           options: Options.FILTER_TYPES
-          onChanged: function(v) { filtersPage.updateRule(index, { type: v }) }
+          onChanged: function(v) {
+            filtersPage.updateRule(index, { type: v })
+            // a pick sets the value itself, which ends the binding above
+            ruleType.value = Qt.binding(function() { return String(ruleRow.rule.type || "") })
+          }
         }
         TextField {
           width: parent.width - ruleType.width - Style.space(28) * 3 - parent.spacing * 4
           height: ruleType.height
           verticalPadding: Style.spacing.xs
-          text: modelData.pattern || ""
-          enabled: modelData.type !== "clear"
-          placeholderText: modelData.type === "merge" || modelData.type === "dir-merge" ? "rules file" : "pattern, e.g. *.tmp or node_modules/"
+          text: ruleRow.rule.pattern || ""
+          enabled: ruleRow.rule.type !== "clear"
+          placeholderText: ruleRow.rule.type === "merge" || ruleRow.rule.type === "dir-merge" ? "rules file" : "pattern, e.g. *.tmp or node_modules/"
           foreground: panel.fg
           font.family: "monospace"
           onTextEdited: filtersPage.updateRule(index, { pattern: text })

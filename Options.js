@@ -269,7 +269,17 @@ var EXIT_CODES = {
 }
 
 function exitText(code) {
-  return EXIT_CODES[code] !== undefined ? EXIT_CODES[code] : ("Exit code " + code)
+  if (EXIT_CODES[code] !== undefined) return EXIT_CODES[code]
+  return code > 128 ? "Ended by signal " + (code - 128) : "Exit code " + code
+}
+
+// What the log says once a run is over. rsync exits 0 over folders it could not
+// remove, and its own word for that is "Success".
+function resultText(status, code, dry) {
+  if (status === "ok") return dry ? "Dry run finished" : "Sync finished"
+  if (status === "stopped") return "Stopped"
+  var text = code === 0 ? "Finished, but not everything could be removed" : exitText(code)
+  return text + (code !== 0 && EXIT_CODES[code] ? " (code " + code + ")" : "") + (dry ? " · dry run" : "")
 }
 
 // ok | partial | failed | stopped
@@ -380,6 +390,17 @@ function redactJob(job) {
   return j
 }
 
+// Path options that belong to the side the destination is on. All the others
+// name a file on this computer.
+var RECEIVER_PATHS = ["partialDir", "tempDir", "backupDir", "confineRoot", "compareDest", "copyDest", "linkDest"]
+
+// rsync takes "~/list.txt" literally: only a shell knows what "~" means.
+function homePath(job, key, value) {
+  var home = String(job.home || "")
+  if (!home || !/^~(\/|$)/.test(value) || (RECEIVER_PATHS.indexOf(key) >= 0 && isRemote(job.dst))) return value
+  return home + value.slice(1)
+}
+
 var SIZE_RE = /^\d+(\.\d+)?([bkmgtBKMGT]([iI]?[bB])?)?([+-]1)?$/
 
 function isRemote(path) {
@@ -406,6 +427,15 @@ function localArg(path) {
   return p
 }
 
+// rsync splits the remote shell command itself and knows no backslash there: a
+// quote is ended by the same quote and nothing else. Written like this the path
+// means the same to rsync and to splitArgs. "" when that is not possible.
+function rshQuote(path) {
+  if (/^[A-Za-z0-9_@%+=:,.\/~-]+$/.test(path)) return path
+  if (path.indexOf("'") < 0) return "'" + path + "'"
+  return /["\\$`]/.test(path) ? "" : '"' + path + '"'
+}
+
 function rshCommand(opts, defaultRsh) {
   var base = String(get(opts, "rsh") || "").trim()
   var port = Number(get(opts, "sshPort")) || 0
@@ -414,15 +444,17 @@ function rshCommand(opts, defaultRsh) {
   if (!base && !port && !identity && !extra) return ""
   var parts = [base || defaultRsh || "ssh"]
   if (port) parts.push("-p " + port)
-  if (identity) parts.push("-i " + quote(identity))
+  if (identity && rshQuote(identity)) parts.push("-i " + rshQuote(identity))
   if (extra) parts.push(extra)
   return parts.join(" ")
 }
 
-// Flags in argv (catalog or extra arguments) that delete or move data
+// Flags in argv (catalog or extra arguments) that delete, move or overwrite
+// more than the files of the job: --force removes whole folders that are in the
+// way of a file, --write-devices writes into the disk behind a device file.
 function destructiveFlags(argv) {
   return argv.filter(function(a) {
-    return /^--(del|delete|delete-(before|during|delay|after|excluded|missing-args)|remove-(source|sent)-files)(=|$)/.test(String(a))
+    return /^--(del|delete|delete-(before|during|delay|after|excluded|missing-args)|remove-(source|sent)-files|force|write-devices)(=|$)/.test(String(a))
   })
 }
 
@@ -466,6 +498,10 @@ var PROTECTED_DIRS = ["/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64"
 // is exactly where a backup belongs, so only the folder itself is refused.
 var SYSTEM_TREES = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr"]
 
+// Sockets and state of the running session, and the folders in it that hold the
+// network shares and documents of other programs. A share itself is fine.
+var SESSION_DIRS = /^\/run\/user(\/[^\/]+(\/(gvfs|doc))?)?$/
+
 function insideSystemTree(p) {
   for (var i = 0; i < SYSTEM_TREES.length; i++) if (isInside(p, SYSTEM_TREES[i])) return true
   return false
@@ -474,7 +510,7 @@ function insideSystemTree(p) {
 // p must be absolute (Locations.absolutePath resolves ~ and relative paths)
 function protectedPath(p, home) {
   if (p === "" || p === "/" || p.charAt(0) !== "/") return true
-  if (PROTECTED_DIRS.indexOf(p) >= 0 || insideSystemTree(p)) return true
+  if (PROTECTED_DIRS.indexOf(p) >= 0 || insideSystemTree(p) || SESSION_DIRS.test(p)) return true
   var h = home ? normalizePath(home) : ""
   // udisks puts your drives in /run/media/USER; other tools (VeraCrypt: /run/media/veracrypt1)
   // mount a drive right there, and its root is a fine mirror target. A drive mounted
@@ -519,10 +555,80 @@ function checkSafety(src, dst, argv, home, errors, warnings) {
     }
   }
   if (src && dst && !isRemote(src) && !isRemote(dst) && src.charAt(0) === "/" && dst.charAt(0) === "/") {
-    var s = normalizePath(src), t = normalizePath(dst)
-    if (isInside(s, t) && deleting) errors.push("The source lies inside the destination: deleting there would remove the source itself")
+    var s = normalizePath(src), t = normalizePath(dst), moving = removesSource(argv)
+    // without a slash at its end the source folder itself goes into the destination
+    var top = /\/$/.test(src) ? "" : "/" + s.replace(/^.*\//, "")
+    var listed = argv.some(function(a) { return /^--(relative|files-from(=.*)?)$/.test(a) })
+    if (s === t) errors.push("Source and destination are the same")
+    else if (isInside(s, t) && deleting) errors.push("The source lies inside the destination: deleting there would remove the source itself")
+    else if (moving && top && !listed && normalizePath(t + top) === s)
+      errors.push("The source is already in the destination, so there is nothing to move")
+    else if (moving && isInside(t, s) && !excludes(argv, top + t.slice(s.length)))
+      errors.push("The destination lies inside the source: every run would move the files one folder deeper. Choose another destination, or exclude it with a filter rule")
     else if (isInside(t, s)) warnings.push("The destination lies inside the source, so it gets copied into itself")
   }
+}
+
+// Whether an exclude rule keeps a folder out of the job. path starts where the
+// copy does. Patterns with wildcards are not looked at: then the answer is no.
+function excludes(argv, path) {
+  for (var i = argv.length - 1; i >= 0 && !isClearRule(argv[i]); i--) {
+    var m = /^--exclude=(\/?)([^*?\[]*[^*?\[\/])\/?$/.exec(argv[i])
+    var at = m ? (path + "/").indexOf("/" + m[2] + "/") : -1
+    if (m && m[1] ? at === 0 : at >= 0) return true
+  }
+  return false
+}
+
+// ---- safety copies
+
+var DATE_PATTERN = "[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]_[0-9]*"
+
+// The path of a destination as its own side knows it, "" if it can't be told
+function pathThere(dst) {
+  var ssh = sshTarget(dst)
+  if (ssh || !isRemote(dst)) return ssh ? ssh.path : dst
+  // for a daemon "/" is the top of its module
+  var m = /^(?:rsync:\/\/[^\/]*\/|[^\/]*::)[^\/]+(\/.*)?$/.exec(dst)
+  return m ? m[1] || "/" : ""
+}
+
+// Safety copies inside the destination are nothing the source has: a run that
+// deletes would move those of earlier runs into its own folder, one level deeper
+// each time. Returns rules that protect them, one for each folder on the way;
+// {date} stands for the folders of all runs.
+function backupRules(dir, dst) {
+  // a relative one is meant from the destination, wherever that is
+  var root = dir.charAt(0) === "/" ? pathThere(dst) : "/destination"
+  if (root.charAt(0) !== "/") return []
+  root = normalizePath(root)
+  var full = normalizePath(dir.charAt(0) === "/" ? dir : root + "/" + dir)
+  if (!isInside(full, root)) return []
+  var path = "", rules = []
+  full.slice(root === "/" ? 1 : root.length + 1).split("/").forEach(function(part) {
+    path += "/" + part
+    // without a wildcard rsync compares the text as it is, backslashes included
+    rules.push("--filter=P " + (/[*?\[]|\{date\}/.test(path) ? path.replace(/[\\*?\[]/g, "\\$&").split("{date}").join(DATE_PATTERN) : path))
+  })
+  return rules
+}
+
+// Extra arguments may have it in two words: "-f", "!"
+function isClearRule(arg) { return /^(--(filter|exclude|include)=|-f *)?(clear|!),?$/.test(arg) }
+
+// argv with the rules for a backup dir inside the destination. The first rule
+// that matches counts, so they go in front of all the others, except that a
+// "clear" rule forgets everything before it.
+function protectBackups(argv, dst) {
+  if (!deletesOnReceiver(argv)) return argv
+  var dir = "", first = argv.length, clear = -1
+  for (var i = argv.length - 1; i >= 0; i--) {
+    if (/^(-[fF]|--(filter|exclude|include))/.test(argv[i])) first = i
+    if (clear < 0 && isClearRule(argv[i])) clear = i
+    if (!dir && /^--backup-dir(=|$)/.test(argv[i])) dir = argv[i].slice(13) || argv[i + 1] || ""
+  }
+  var at = clear < 0 ? first : clear + 1
+  return dir ? argv.slice(0, at).concat(backupRules(dir, dst), argv.slice(at)) : argv
 }
 
 // Returns { argv, errors, warnings }. argv excludes the program name and the
@@ -566,7 +672,10 @@ function buildArgs(job, defaultRsh) {
       break
     case "list":
       var lines = String(v).split("\n")
-      for (var l = 0; l < lines.length; l++) if (lines[l].trim() !== "") argv.push(def.flag + "=" + lines[l].trim())
+      for (var l = 0; l < lines.length; l++) if (lines[l].trim() !== "") argv.push(def.flag + "=" + homePath(job, def.key, lines[l].trim()))
+      break
+    case "path":
+      if (String(v) !== "") argv.push(def.flag + "=" + homePath(job, def.key, String(v)))
       break
     default:
       if (String(v) !== "") argv.push(def.flag + "=" + v)
@@ -575,6 +684,8 @@ function buildArgs(job, defaultRsh) {
 
   var rsh = rshCommand(opts, defaultRsh)
   if (rsh) argv.push("--rsh=" + rsh)
+  var identity = String(get(opts, "sshIdentity") || "").trim()
+  if (identity && !rshQuote(identity)) errors.push("SSH identity file: rsync can't handle this path, rename the file (it has an apostrophe together with \" \\ $ or `)")
 
   var filters = job.filters || []
   for (i = 0; i < filters.length; i++) {
@@ -592,6 +703,11 @@ function buildArgs(job, defaultRsh) {
   if (extra === null) errors.push("Extra arguments: unbalanced quotes")
   else for (i = 0; i < extra.length; i++) argv.push(extra[i])
 
+  // rsync reads the lists while it goes through its arguments, so --from0 only
+  // counts for the ones behind it
+  if (argv.indexOf("--from0") > 0) argv = ["--from0"].concat(argv.filter(function(a) { return a !== "--from0" }))
+  argv = protectBackups(argv, String(job.dst || "").trim())
+
   // ---- consistency checks
   var on = function(k) { return isOn(opts, k) }
   if (on("inplace") && on("delayUpdates")) errors.push("Update in place and Delay updates can't be combined")
@@ -606,20 +722,19 @@ function buildArgs(job, defaultRsh) {
   if (get(opts, "readBatch") && (get(opts, "writeBatch") || get(opts, "onlyWriteBatch")))
     errors.push("Read batch can't be combined with writing a batch")
   if (on("quiet") && Number(get(opts, "verbose")) > 0) warnings.push("Quiet and Verbosity cancel each other")
-  var bdirRel = String(get(opts, "backupDir") || "")
-  var dstT0 = String(job.dst || "").trim()
-  if (on("backup") && bdirRel && on("deleteExcluded")
-      && (bdirRel.charAt(0) !== "/" || (!isRemote(dstT0) && isInside(normalizePath(bdirRel), normalizePath(dstT0)))))
-    warnings.push("Delete excluded also removes the backups kept inside the destination")
   if (on("crtimes")) warnings.push("Creation times need rsync built with crtimes support and a file system that stores them; otherwise rsync stops with an error")
   if (on("safeNames")) {
     var srcT = String(job.src || "").trim(), dstT = String(job.dst || "").trim()
     if (isRemote(srcT) || isRemote(dstT)) errors.push("Safe file names works with local folders and drives only: turn it off (Options › Filter options) for server paths, or switch to Easy mode, which does it for you")
-    var clash = ["relative", "filesFrom", "linkDest", "compareDest", "copyDest", "readBatch", "writeBatch", "onlyWriteBatch", "listOnly", "keepDirlinks"]
-      .filter(function(k) { return BY_KEY[k].type === "bool" ? on(k) : !!get(opts, k) })
+    // looked for in argv: they may also be typed into Extra arguments
+    var clash = ["relative", "filesFrom", "linkDest", "compareDest", "copyDest", "readBatch", "writeBatch", "onlyWriteBatch", "listOnly", "keepDirlinks", "iconv"]
+      .filter(function(k) {
+        var flag = BY_KEY[k].flag, letter = BY_KEY[k].short.charAt(1)
+        // a letter may be one of several ("-aR"), but not part of the value of another ("-eR")
+        var short = new RegExp("^-[^\\W_BMTef]*" + letter)
+        return argv.some(function(a) { return a === flag || a.indexOf(flag + "=") === 0 || (letter !== "" && short.test(a)) })
+      })
     if (clash.length) errors.push("Safe file names can't be combined with " + clash.map(function(k) { return BY_KEY[k].label }).join(", "))
-    var bdir = String(get(opts, "backupDir") || "")
-    if (bdir && bdir.charAt(0) !== "/") errors.push("Safe file names needs an absolute Backup dir")
   }
 
   var line = commandLine(argv)
@@ -635,7 +750,6 @@ function buildArgs(job, defaultRsh) {
   var readBatch = !!get(opts, "readBatch")
   if (!src && !readBatch) errors.push("Choose a source")
   if (!dst && !listOnly) errors.push("Choose a destination")
-  if (src && dst && src.replace(/\/+$/, "") === dst.replace(/\/+$/, "")) errors.push("Source and destination are the same")
   if (isRemote(src) && isRemote(dst)) errors.push("Source and destination can't both be remote")
   // "a/Nextcloud" -> "b/Nextcloud" without a trailing slash nests the folder
   var base = function(p) { return p.replace(/\/+$/, "").replace(/^.*[\/:]/, "") }
@@ -645,24 +759,21 @@ function buildArgs(job, defaultRsh) {
   return { argv: argv, errors: errors, warnings: warnings }
 }
 
-// Full argv for a run: GUI flags for progress/itemize/stats, then the paths.
-// {date} in the backup dir: one folder per run
+// {date} in the backup dir: one folder per run. With seconds, or a second run
+// in the same minute would replace the copies of the first.
 function expandDate(text, now) {
   var d = new Date(now === undefined ? Date.now() : now)
   var p = function(n) { return (n < 10 ? "0" : "") + n }
-  var stamp = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes())
+  var stamp = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds())
   return String(text).split("{date}").join(stamp)
 }
 
+// Full argv for a run: GUI flags for progress/itemize/stats, then the paths.
 function runArgs(job, defaultRsh, dryRun, now) {
-  if (job.opts && typeof job.opts.backupDir === "string" && job.opts.backupDir.indexOf("{date}") >= 0) {
-    job = Object.assign({}, job)
-    job.opts = Object.assign({}, job.opts, { backupDir: expandDate(job.opts.backupDir, now) })
-  }
   var built = buildArgs(job, defaultRsh)
   var argv = ["rsync"]
   if (dryRun) argv.push("--dry-run")
-  argv = argv.concat(built.argv)
+  argv = argv.concat(built.argv.map(function(a) { return /^--backup-dir=/.test(a) ? expandDate(a, now) : a }))
   argv.push("--info=progress2", "--itemize-changes", "--stats", "--outbuf=L")
   var src = String(job.src || "").trim()
   var dst = String(job.dst || "").trim()
@@ -674,7 +785,8 @@ function runArgs(job, defaultRsh, dryRun, now) {
 
 // ---- output parsing
 
-var PROGRESS_RE = /^\s*([\d,.]+[KMGTP]?)\s+(\d{1,3})%\s+([\d,.]+[kKMGTP]?B\/s)\s+(\d+:\d{2}:\d{2})(?:\s+\(xfr#(\d+),\s+(?:ir|to)-chk=(\d+)\/(\d+)\))?/
+// rsync 3.5.2 writes "3,000,000B 100%    297MB/s", older ones "3,000,000 100%  707.44MB/s"
+var PROGRESS_RE = /^\s*([\d,.]+(?:[KMGTPE]i?)?)B?\s+(\d{1,3})%\s+((?:[\d,.]+(?:[kKMGTPE]i?)?|>MAX ?)B\/s)\s+(\d+:\d{2}:\d{2}|\?\?:\?\?:\?\?)(?:\s+\(xfr#(\d+),\s+(?:ir|to)-chk=(\d+)\/(\d+)\))?/
 
 function parseProgress(line) {
   var m = PROGRESS_RE.exec(String(line))
@@ -733,20 +845,20 @@ function parseNotDeleted(line) {
 }
 
 function parseNumber(s) {
-  return Number(String(s).replace(/,/g, "")) || 0
+  return Number(String(s).replace(/[.,]/g, "")) || 0   // whole numbers, "1.234" in a German locale
 }
 
 // Collects --stats lines into an object; returns true when the line was a stat.
 function parseStat(line, stats) {
   var s = String(line)
   var m
-  if ((m = /^Number of files: ([\d,]+)/.exec(s))) { stats.files = parseNumber(m[1]); return true }
-  if ((m = /^Number of created files: ([\d,]+)/.exec(s))) { stats.created = parseNumber(m[1]); return true }
-  if ((m = /^Number of deleted files: ([\d,]+)/.exec(s))) { stats.deleted = parseNumber(m[1]); return true }
-  if ((m = /^Number of regular files transferred: ([\d,]+)/.exec(s))) { stats.transferred = parseNumber(m[1]); return true }
-  if ((m = /^Total file size: ([\d,.]+[KMGTP]?)/.exec(s))) { stats.totalSize = m[1]; return true }
-  if ((m = /^Total transferred file size: ([\d,.]+[KMGTP]?)/.exec(s))) { stats.transferredSize = m[1]; return true }
-  if ((m = /^sent ([\d,.]+[KMGTP]?) bytes\s+received ([\d,.]+[KMGTP]?) bytes\s+([\d,.]+[KMGTP]?) bytes\/sec/.exec(s))) {
+  if ((m = /^Number of files: ([\d,.]+)/.exec(s))) { stats.files = parseNumber(m[1]); return true }
+  if ((m = /^Number of created files: ([\d,.]+)/.exec(s))) { stats.created = parseNumber(m[1]); return true }
+  if ((m = /^Number of deleted files: ([\d,.]+)/.exec(s))) { stats.deleted = parseNumber(m[1]); return true }
+  if ((m = /^Number of regular files transferred: ([\d,.]+)/.exec(s))) { stats.transferred = parseNumber(m[1]); return true }
+  if ((m = /^Total file size: ([\d,.]+(?:[KMGTPE]i?)?)/.exec(s))) { stats.totalSize = m[1]; return true }
+  if ((m = /^Total transferred file size: ([\d,.]+(?:[KMGTPE]i?)?)/.exec(s))) { stats.transferredSize = m[1]; return true }
+  if ((m = /^sent ([\d,.]+(?:[KMGTPE]i?)?) bytes\s+received ([\d,.]+(?:[KMGTPE]i?)?) bytes\s+([\d,.]+(?:[KMGTPE]i?)?) bytes\/sec/.exec(s))) {
     stats.sent = m[1]; stats.received = m[2]; stats.rate = m[3]; return true
   }
   if (/^(Number of|Total |Literal data|Matched data|File list |total size is)/.test(s)) return true

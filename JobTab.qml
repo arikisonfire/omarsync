@@ -55,7 +55,7 @@ Flickable {
         id: contentsRow
         spacing: Style.spacing.md
         anchors.verticalCenter: parent.verticalCenter
-        visible: panel.job.src !== ""
+        visible: panel.src !== ""
         ToggleSwitch {
           checked: panel.contentsOnly
           foreground: panel.fg
@@ -67,11 +67,11 @@ Flickable {
           anchors.verticalCenter: parent.verticalCenter
           width: jobColumn.width - swapButton.width - Style.space(80)
           wrapMode: Text.WordWrap
-          readonly property string name: String(panel.job.src).replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/"
-          readonly property string dstName: String(panel.job.dst).replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/"
+          readonly property string name: panel.src.replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/"
+          readonly property string dstName: panel.dst.replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/"
           text: panel.contentsOnly
-            ? "Copy the contents of “" + name + "” into " + (panel.job.dst ? "“" + dstName + "”" : "the destination")
-            : "Copy the folder “" + name + "” itself: creates " + (panel.job.dst ? dstName + "/" : "") + name
+            ? "Copy the contents of “" + name + "” into " + (panel.dst ? "“" + dstName + "”" : "the destination")
+            : "Copy the folder “" + name + "” itself: creates " + (panel.dst ? dstName + "/" : "") + name
           color: panel.dim
           font.family: panel.ff
           font.pixelSize: Style.font.caption
@@ -149,7 +149,7 @@ Flickable {
               text: "Test connection"
               iconText: panel.icons.connect
               bordered: true
-              enabled: !panel.busy && panel.plainSsh
+              enabled: !panel.view.busy && panel.plainSsh
               opacity: enabled ? 1 : 0.5
               foreground: panel.fg
               fontFamily: panel.ff
@@ -160,7 +160,7 @@ Flickable {
               text: "Set up key login"
               iconText: panel.icons.key
               bordered: true
-              enabled: !panel.busy && panel.plainSsh
+              enabled: !panel.view.busy && panel.plainSsh
               opacity: enabled ? 1 : 0.5
               tooltipText: "Install " + panel.setupKeyFile + " on the server (created if it does not exist yet), so the server password is no longer needed. A key with a passphrase asks for it until the keyring remembers it."
               foreground: panel.fg
@@ -242,10 +242,10 @@ Flickable {
       width: parent.width
       answers: panel.easyAnswers
       summary: {
-        var base = function(p) { return String(p).replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/" }
+        var base = function(p) { return p.replace(/\/+$/, "").replace(/^.*[\/:]/, "") || "/" }
         return Easy.summary(panel.job, {
-          srcName: base(panel.job.src) === "/" && panel.job.srcAnchor ? panel.job.srcAnchor.label : base(panel.job.src),
-          dstName: base(panel.job.dst) === "/" && panel.job.dstAnchor ? panel.job.dstAnchor.label : base(panel.job.dst),
+          srcName: base(panel.src) === "/" && panel.job.srcAnchor ? panel.job.srcAnchor.label : base(panel.src),
+          dstName: base(panel.dst) === "/" && panel.job.dstAnchor ? panel.job.dstAnchor.label : base(panel.dst),
           contentsOnly: panel.contentsOnly, remote: panel.remotePath !== "", dstFs: panel.dstFs
         })
       }
