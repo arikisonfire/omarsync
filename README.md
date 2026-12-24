@@ -196,7 +196,8 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
 - Those deletions are reached through directory file descriptors opened with
   `O_NOFOLLOW`, from `/` down to the destination and below it. A destination swapped
   in the meantime and a symlinked folder inside it are reported and skipped instead
-  of followed, and a drive that appeared inside the destination is left alone.
+  of followed, and so is a drive that turns up inside the destination, even in the
+  middle of a run: the kernel says for every folder that is opened which mount it is on.
 - A deleting run needs a **second click** on *Confirm run* within four seconds.
   Editing the job cancels it.
 - **Dry run** is always one click away and changes nothing.
@@ -294,7 +295,7 @@ Automated tests, no shell needed:
 ```sh
 node test-options.js        # 34 tests: option catalog, argv, safety guards, parsing, presets
 node test-easy.js           #  9 tests: Easy mode questions, answers and summary
-python3 test-safenames.py   # 57 tests: safe file names against a real rsync
+python3 test-safenames.py   # 59 tests: safe file names against a real rsync
 ```
 
 **Not tested yet**, so reports are welcome: laptop-to-laptop over SSH, uploading to

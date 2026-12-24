@@ -305,17 +305,19 @@ class Options:
 
 # ---- folders by descriptor
 
-def fd_path(fd):
-    """The path an open folder has right now, or None if it can't be told."""
+def mount_of(fd):
+    """The kernel's number for the mount an open folder lies on, or None if it
+    can't be told. Every mount has its own, a second one of the same drive too."""
     try:
-        return os.readlink("/proc/self/fd/%d" % fd)
-    except OSError:
+        with open("/proc/self/fdinfo/%d" % fd) as lines:
+            return next((int(line[7:]) for line in lines if line.startswith("mnt_id:")), None)
+    except (OSError, ValueError):
         return None
 
 
 def mount_table():
     """{mount point: file system type} of this system. Without the whole list a
-    mounted drive would look like any other folder."""
+    drive that ignores case would look like any other folder."""
     table = {}
     try:
         with open("/proc/self/mountinfo", "rb") as lines:
@@ -332,19 +334,18 @@ def mount_table():
     return table
 
 
-def open_folder(name, dir_fd, mounts=(), flags=os.O_RDONLY):
+def open_folder(name, dir_fd, mount=None, flags=os.O_RDONLY):
     """The folder `name` in dir_fd. A symlink fails with ELOOP or ENOTDIR. One
-    that is a mount point fails with EBUSY: a drive that appeared inside the
-    destination is not this job's to empty."""
+    that is not on `mount`, if that is given, fails with EBUSY: a drive that
+    appeared inside the destination is not this job's to empty."""
     fd = os.open(name, flags | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    path = fd_path(fd) if mounts else ""
-    if path is None or path in mounts:             # None: can't be told, so it may be one
+    if mount is not None and mount_of(fd) != mount:
         os.close(fd)
         raise OSError(errno.EBUSY, "a drive is mounted here")
     return fd
 
 
-def walk_down(base_fd, rel, mounts=(), make=False):
+def walk_down(base_fd, rel, mount=None, make=False):
     """The folder `rel` below base_fd, following nothing on the way. With
     `make`, folders that are missing are created."""
     fd = os.dup(base_fd)
@@ -357,7 +358,7 @@ def walk_down(base_fd, rel, mounts=(), make=False):
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-            deeper = open_folder(part, fd, mounts, os.O_PATH)
+            deeper = open_folder(part, fd, mount, os.O_PATH)
             os.close(fd)
             fd = deeper
         return open_folder(".", fd)
@@ -548,7 +549,7 @@ class Job:
         self.times = {}          # folders the passes write into -> the times rsync had given them
         self.targets = {"": ""}
         self.dest = Destination(dst)
-        self.base, self.mounts, self.nowhere = None, (), None
+        self.base, self.mount, self.nowhere = None, None, None
         self.blind = ignores_case(dst)
 
     def complain(self, text, code=23):
@@ -710,10 +711,9 @@ class Job:
                 self.complain("cannot open the destination “%s” (%s): renamed leftovers there are kept" % (self.dst, reason(err)))
                 self.hold = True
             return
-        here = fd_path(self.base)
-        if here is None:
+        self.mount = mount_of(self.base)
+        if self.mount is None:
             raise Refused("cannot tell whether a drive is mounted inside the destination")
-        self.mounts = frozenset(p for p in mount_table() if p.startswith(here.rstrip("/") + "/"))
         if self.options.on("one-file-system"):
             top = self.src_base if self.contents else self.src
             self.src_device = os.lstat(top).st_dev if os.path.lexists(top) else None
@@ -799,7 +799,7 @@ class Job:
 
     def step_into(self, fd, name, there, rel, ours):
         try:
-            sub = open_folder(name, fd, self.mounts)
+            sub = open_folder(name, fd, self.mount)
         except OSError as err:
             return self.cannot_enter(there, err)
         try:
@@ -855,7 +855,7 @@ class Job:
         """Fills in what a folder on DST holds."""
         try:
             parent, name = os.path.split(entry.there)
-            above = walk_down(self.base, parent, self.mounts)
+            above = walk_down(self.base, parent, self.mount)
             try:
                 self._read_folder(above, name, entry)
             finally:
@@ -866,7 +866,7 @@ class Job:
 
     def _read_folder(self, above, name, entry):
         try:
-            fd = open_folder(name, above, self.mounts)
+            fd = open_folder(name, above, self.mount)
         except OSError as err:
             entry.stuck = True
             return self.cannot_enter(entry.there, err)
@@ -1022,7 +1022,7 @@ class Job:
                 rest.append(entry)
                 continue
             try:
-                above = walk_down(self.base, os.path.dirname(entry.there), self.mounts)
+                above = walk_down(self.base, os.path.dirname(entry.there), self.mount)
             except OSError as err:
                 self.cannot_enter(os.path.dirname(entry.there) or self.dst, err)
                 continue
@@ -1047,7 +1047,7 @@ class Job:
         """Deletes an entry as far as the verdict goes, the deepest things first."""
         if entry.is_dir and entry.inside:
             try:
-                fd = open_folder(name, above, self.mounts)
+                fd = open_folder(name, above, self.mount)
             except OSError as err:
                 return self.cannot_enter(entry.there, err)
             try:
@@ -1286,7 +1286,7 @@ class Job:
             if on("keep-dirlinks"):                # links to folders are meant to be followed
                 above = os.open(os.path.join(self.dst, self.to(parent)), os.O_RDONLY | os.O_DIRECTORY)
             else:
-                above = walk_down(self.base, self.to(parent), self.mounts)
+                above = walk_down(self.base, self.to(parent), self.mount)
         except OSError as err:
             if self.dry:
                 return void                        # its folder is only created by a real run
@@ -1340,7 +1340,7 @@ class Job:
         if kind == "-" and on("max-size", "min-size", "update") or not is_dir and on("existing", "ignore-non-existing"):
             raise OSError(errno.EEXIST, OTHER_KIND)   # it may not be copied at all
         if stat.S_ISDIR(st.st_mode):               # only an empty one makes way, delete() has seen to the rest
-            fd = open_folder(name, above, self.mounts)
+            fd = open_folder(name, above, self.mount)
             try:
                 if os.listdir(fd):
                     raise OSError(errno.EEXIST, OTHER_KIND)

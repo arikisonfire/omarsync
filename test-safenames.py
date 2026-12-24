@@ -90,11 +90,11 @@ def names(top):
     return {path.rstrip("/") for path in held(top)}
 
 
-def run(root, direction, *args, rsync=RSYNC, change=None):
+def run(root, direction, *args, rsync=RSYNC, change=None, within=()):
     tmp = os.path.join(root, "tmp")
     os.makedirs(tmp, exist_ok=True)
     helper = ["-I", "-B", "-c", CHANGED, HELPER, change] if change else ["-I", "-B", HELPER]
-    proc = subprocess.run([sys.executable] + helper + [direction, rsync] + list(args), cwd=root,
+    proc = subprocess.run(list(within) + [sys.executable] + helper + [direction, rsync] + list(args), cwd=root,
                           env=dict(os.environ, TMPDIR=tmp), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     code, out, err = proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
     assert "Traceback" not in err, err
@@ -730,15 +730,17 @@ def walk_down_refuses_symlinks(root):
         for rel in ("..", "real/../..", "./real", "real//deep"):
             fails((errno.EINVAL,), sn.walk_down, base, rel)
         fails((errno.ENOENT,), sn.walk_down, base, "nothing/here")
-        # a folder that is a mount point is refused, here without mounting one
-        deep = os.path.realpath(root + "/base/real/deep")
-        fails((errno.EBUSY,), sn.walk_down, base, "real/deep", {deep})
-        os.close(sn.walk_down(base, "real/deep", {root + "/elsewhere"}))
-        # so is any folder while its path can't be told: it may be one
+        # a folder on another mount is refused, /proc for one
+        os.close(sn.walk_down(base, "real/deep", sn.mount_of(base)))
+        top = os.open("/", os.O_PATH | os.O_DIRECTORY)
+        fails((errno.EBUSY,), sn.walk_down, top, "proc/sys", sn.mount_of(top))
+        os.close(sn.walk_down(top, "proc/sys"))
+        os.close(top)
+        # so is any folder while that can't be told
         blind = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(blind)
-        blind.fd_path = lambda fd: None
-        fails((errno.EBUSY,), blind.walk_down, base, "real/deep", {root + "/elsewhere"})
+        blind.mount_of = lambda fd: None
+        fails((errno.EBUSY,), blind.walk_down, base, "real/deep", sn.mount_of(base))
         os.close(blind.walk_down(base, "real/deep"))
         assert "/" in sn.mount_table(), "no mount points were read"
         os.close(sn.walk_down(base, "new/one", make=True))
@@ -766,7 +768,7 @@ sn.open = changed
             (unreadable % "return io.BytesIO(b'')", "cannot list what is mounted (the list is not complete)"),
             (unreadable % "return io.BytesIO(b'36 21 0:32 / /mnt rw - tmpfs none rw\\n')", "cannot list what is mounted (the list is not complete)"),
             (unreadable % "return io.BytesIO(b'21 1 8:1 / / rw - ext4 /dev/sda1 rw\\n36 21 0:3')", "cannot list what is mounted (unknown format)"),
-            ("sn.fd_path = lambda fd: None", "cannot tell whether a drive is mounted inside the destination")):
+            ("sn.mount_of = lambda fd: None", "cannot tell whether a drive is mounted inside the destination")):
         for more in ((), ("-n",)):
             code, out, err = run(root, "to", "-rt", "--delete", "-i", *more, "--", "src/", "dst/", change=change)
             same((code, out), (1, ""), "exit code and output")
@@ -774,6 +776,70 @@ sn.open = changed
             same(held(root + "/dst"), dict(files, **{"drive/": ""}), "the destination")
     code, out, err = run(root, "to", "-rt", "--delete", "-i", "--", "src/", "dst/")
     same((code, err, names(root + "/dst")), (0, "", {"a.txt", "b？.txt"}), "the same job with the list")
+
+
+OWN = ["unshare", "-Urm"]          # a namespace in which a test may mount things
+
+
+def can_mount(root):
+    try:
+        return subprocess.run(OWN + ["mount", "--bind", root, root], stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+@case
+def a_drive_that_appears_during_the_run(root):
+    """It covers folders this file has already looked into and holds files of
+    the same names. Where mounting is not allowed, these folders only claim to
+    be on another drive."""
+    drive = {"photo.txt": "precious", "gone？.txt": "precious", "more.txt": "precious"}
+    lay(root + "/drive", drive)
+    allowed = can_mount(root)
+    claim = """
+real = sn.mount_of
+def mount_of(fd):
+    there = sn.os.readlink("/proc/self/fd/%d" % fd)
+    return -1 if there.endswith(("/nas", "/Docs")) and sn.os.path.exists("there") else real(fd)
+sn.mount_of = mount_of
+"""
+    for flags in (["--delete-after"], ["--delete-delay", "--force"], ["--delete-after", "--backup"]):
+        shutil.rmtree(root + "/dst", ignore_errors=True)
+        lay(root, {"src/a.txt": "x", "src/b?.txt": "x", "src/Docs/c.txt": "x",
+                   "dst/gone？/nas/photo.txt": "old", "dst/gone？/x.txt": "old", "dst/Docs/gone？.txt": "old", "dst/Docs/c.txt": "x"})
+        if os.path.exists(root + "/there"):
+            os.unlink(root + "/there")
+        mount = "mount --bind drive dst/gone？/nas; mount --bind drive dst/Docs" if allowed else ":"
+        code, out, err = run(root, "to", "-rt", *flags, "-i", "--", "src/", "dst/", rsync=wrapper(root, "[ -e there ] || { %s; touch there; }" % mount),
+                             within=OWN if allowed else (), change=None if allowed else claim)
+        same(held(root + "/drive"), drive, "the drive")
+        same(code, 23, "exit code (%s)" % err)
+        for there in ("gone？/nas", "Docs"):
+            assert "a drive is mounted inside “%s”" % there in err, err
+        left = held(root + "/dst")
+        same([left.get("gone？/nas/photo.txt"), left.get("Docs/gone？.txt")], ["old", "old"], "what the drive covers")
+        assert {"a.txt", "b？.txt"} <= set(left) and "gone？/x.txt" not in left, left
+
+
+@case
+def a_drive_that_was_there_before(root):
+    """In a folder the job has too, what else is there is rsync's to judge, except
+    for names it can't: those are this file's, and it stays out. In a folder the
+    job doesn't have, rsync would empty the drive as well: it is kept from that."""
+    if not can_mount(root):
+        return print("     not checked: mounting in a namespace of its own is not allowed here")
+    lay(root, {"src/Docs/new.txt": "x", "src/a?/new.txt": "x", "src/gone？.txt": "-", "dst/Docs/": "", "dst/a？/": "", "dst/old？.txt": "x",
+               "drive/old？.txt": "precious", "drive/old？/deep.txt": "precious", "usb/plain.txt": "precious"})
+    within = OWN + ["sh", "-c", 'mount --bind drive dst/Docs; mount --bind drive dst/a？; mount --bind usb dst/Old/nas; exec "$@"', "sh"]
+    for flags in (["--delete"], ["--delete-after"], ["--delete", "-n"]):
+        lay(root, {"dst/Old/nas/": "", "dst/Old/x.txt": "x"})
+        code, out, err = run(root, "to", "-rt", *flags, "-i", "--", "src/", "dst/", within=within)
+        same(code, 23, "exit code (%s)" % err)
+        for there in ("Docs", "a？"):
+            assert "a drive is mounted" in err and "“%s" % there in err, err
+        kept = held(root + "/drive")
+        same([kept.get("old？.txt"), kept.get("old？/deep.txt")], ["precious", "precious"], "the drive (%s)" % " ".join(flags))
+        same(held(root + "/usb"), {"plain.txt": "precious"}, "the drive in a folder that goes (%s)" % " ".join(flags))
 
 
 @case
