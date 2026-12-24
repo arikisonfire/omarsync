@@ -102,15 +102,15 @@ Every profile can be started by name, from a keybinding, a script or a timer:
 omarchy-shell io.github.arikisonfire.rsync.jobs run "Photos → Backup HDD"
 omarchy-shell io.github.arikisonfire.rsync.jobs dryRun "Photos → Backup HDD"
 omarchy-shell io.github.arikisonfire.rsync.jobs stop
-omarchy-shell io.github.arikisonfire.rsync.jobs status      # idle | running 42% | ok | failed …
+omarchy-shell io.github.arikisonfire.rsync.jobs status      # idle | starting | running 42% | ok | failed | not started …
 omarchy-shell io.github.arikisonfire.rsync.jobs show log    # job | options | filters | history | log
 ```
 
 The run shows up in the bar icon, the log and the history like any other run.
 Before it starts, the drive list is read again. If the disk is not plugged in or a
-safety check fails, nothing runs and a notification says why (unless
-notifications are turned off in the settings). Only one run at a time: while one is
-on, the command says so and starts nothing.
+safety check fails, nothing runs: `status` says `not started`, and a notification
+says why (unless notifications are turned off in the settings). Only one run at a
+time: while one is on, the command says so and starts nothing.
 
 > The command itself counts as the confirmation, so a profile that deletes (Mirror,
 > Move) runs **without the second click**. Try it with `dryRun` first.
@@ -168,8 +168,8 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
   root. `/mnt`, `/srv`, `/opt`, `/media`, `/tmp` and `/var` are refused as such,
   but a folder inside them is exactly where a backup belongs and stays allowed.
   The same protection applies to the source of a Move.
-- Before such a run, local paths are resolved to the folders they really lead to and
-  checked again, so a symlink can't smuggle the job into your home folder, and
+- Right before such a run, local paths are resolved to the folders they really lead to
+  and checked again, so a symlink can't smuggle the job into your home folder, and
   `Backup` and `backup` are known to be one folder on a FAT drive. Every mount point
   is checked too, network shares included: what is mounted inside the destination is
   never emptied along with it. That also goes for `--force`, which clears a folder
@@ -280,7 +280,7 @@ rsync 3.5.2 and OpenSSH 10.6p2.
 | Linux server (StartOS) over SSH → the same USB disk | Password login answered in the popup, password remembered in the keyring, `Set up key login`, and a key with a passphrase kept in the keyring |
 | exFAT and FAT32 images on a loop device | Edge cases of safe file names: look-alike collisions, names differing only in case, names that would become `.` or `..`, deletions with `--max-delete`, a symlinked folder on the destination, and on FAT32 paths typed in another case than on the drive |
 | Random folders and options, over 5,000 jobs, a third of them on exFAT and FAT32 | Safe file names against plain rsync: same files, same deletions, same list of changes |
-| The Omarchy shell in a private session | Two monitors, a locked keyring, wrong and saved passwords, key setup with a real `sshd`, unreadable settings files, a monitor unplugged during a run, and a Mirror onto a folder with something mounted in it while `findmnt` or `lsblk` fails, hangs or answers with half a list |
+| The Omarchy shell in a private session | Two monitors, a locked keyring, wrong and saved passwords, key setup with a real `sshd`, unreadable settings files, a monitor unplugged during a run, and a Mirror onto a folder with something mounted in it while `findmnt` or `lsblk` fails, hangs or answers with half a list, or with the drive swapped between the click and the start |
 
 The USB disk and the server were last used with 1.0.5. Safe file names were
 rewritten for 1.0.6. That version and 1.0.7 ran on the images and in the private

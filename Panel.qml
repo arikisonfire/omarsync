@@ -579,6 +579,7 @@ Panel {
     id: lsblk
     command: ["lsblk", "-J", "-o", "NAME,PATH,UUID,LABEL,MOUNTPOINTS,RM,HOTPLUG,TRAN,SIZE,MODEL,FSTYPE,SERIAL"]
     stdout: StdioCollector { id: lsblkOut; waitForEnd: true }
+    onRunningChanged: if (!running) Qt.callLater(root.launchPending)
     onExited: function(code) {
       var parsed = code === 0 ? Locations.parseLsblk(lsblkOut.text) : []
       var json = JSON.stringify(parsed)
@@ -588,6 +589,7 @@ Panel {
       // Reassigning an identical list would rebuild every binding using it.
       if (!root.mountsUnknown && json !== root._mountsJson) { root._mountsJson = json; root.mounts = parsed }
       root.mountsLoaded = !root.mountsUnknown
+      if (root.pendingLaunch) root.pendingLaunch.drives = true
       if (root.pendingRun) {
         var r = root.pendingRun
         root.pendingRun = null
@@ -711,8 +713,7 @@ Panel {
     : root.scan ? root.scan.percent / 100
     : root.current && root.current.dry ? -1
     : root.progress ? root.progress.percent / 100 : -1
-  readonly property bool checking: preflight.running
-  readonly property bool busy: runSession.active || auxSession.active || checking || pendingLaunch !== null
+  readonly property bool busy: runSession.active || auxSession.active || preflight.running || pendingLaunch !== null
 
   // What a running job is doing right now, in the three lengths the UI needs:
   // "long" for the bar tooltip, "rate" for the log header, "short" for the
@@ -740,43 +741,66 @@ Panel {
   readonly property var changedItems: itemModel
   readonly property var messages: logModel
 
-  function startRun(dry) {
+  // drives: lsblk has just answered
+  function startRun(dry, drives) {
     if (root.view.busy) return false
-    root.refreshMounts()
+    if (!drives) root.refreshMounts()
     var r = Options.runArgs(root.runJob, root.defaultRsh, dry)
     if (r.errors.length || root.blockers.length) { root.tab = "job"; return false }
     if (!dry && root.destructive && !root.confirmDestructive) { root.confirmDestructive = true; confirmReset.restart(); return false }
     root.confirmDestructive = false
 
-    // The checks above are lexical: a symlink (~/backup -> ~) must not slip
-    // through, so local paths of a deleting run are resolved first.
-    var local = [root.runJob.src, root.runJob.dst].filter(function(p) { return p && !Options.isRemote(p) })
-    if (Options.destructiveFlags(r.argv).length && local.length) {
-      // The answer has one line per path, so a path containing a line break
-      // would shift every following line into the wrong slot (the resolved
-      // destination read as the home folder, for instance) and quietly defeat
-      // the checks.
-      if (local.concat([root.home]).some(function(p) { return p.indexOf("\n") >= 0 })) {
-        root.preflightFailed("Paths containing line breaks are not supported")
-        return false
-      }
-      preflight.dry = dry
-      preflight.argv = r.argv
-      preflight.forJob = JSON.stringify(root.runJob)
-      var here = function(p) { return p && !Options.isRemote(p) ? p : "/" }
-      preflight.command = ["sh", "-c", Locations.PREFLIGHT, "preflight", here(root.runJob.src), here(root.runJob.dst), root.home]
-      preflight.waiting = true
-      preflight.running = true
-      return true
+    root.pendingLaunch = { dry: dry, argv: r.argv, forJob: JSON.stringify(root.runJob), drives: drives === true }
+    pendingLaunchTimeout.restart()
+    if (root.keyringPending) {
+      sshResolveTimer.stop()
+      root.resolveKeyringTarget()
     }
-    return launchRun(dry, r.argv)
+    Qt.callLater(root.launchPending)
+    return true
+  }
+
+  // A run on its way, until rsync starts or the run is refused. It waits for
+  // two answers first: the drives as they are now, and for a server the
+  // user@host behind its name. An IPC run or a rerun from the history has just
+  // loaded its job, and starting before that is resolved would leave the saved
+  // password unused.
+  property var pendingLaunch: null   // { dry, argv, forJob, drives: lsblk has answered since }
+  readonly property bool keyringPending: root.sshResolveKey !== "" && root.keyringKey !== root.sshResolveKey
+
+  // Both normally answer at once. If ssh -G hangs (a Match exec in
+  // ~/.ssh/config, say), run without the keyring rather than not at all.
+  Timer { id: pendingLaunchTimeout; interval: 5000; onTriggered: root.launchPending(true) }
+
+  function launchPending(late) {
+    var l = root.pendingLaunch
+    if (!l || preflight.waiting || !late && (lsblk.running || root.keyringPending)) return
+    pendingLaunchTimeout.stop()
+    if (!l.drives) {
+      root.mountsUnknown = true
+      root.mountsLoaded = false
+    }
+    if (l.forJob !== JSON.stringify(root.runJob)) return root.preflightFailed("The job changed before the run started")
+    if (root.blockers.length) return root.preflightFailed(root.blockers[0])
+    // The checks so far are lexical: a symlink (~/backup -> ~) must not slip
+    // through, so local paths of a deleting run are resolved first. This is the
+    // last step before rsync starts, so that what it finds still holds then.
+    var local = [root.runJob.src, root.runJob.dst].filter(function(p) { return p && !Options.isRemote(p) })
+    if (!Options.destructiveFlags(l.argv).length || !local.length) return root.launchRun(l.dry, l.argv)
+    // The answer has one line per path, so a path containing a line break
+    // would shift every following line into the wrong slot (the resolved
+    // destination read as the home folder, for instance) and quietly defeat
+    // the checks.
+    if (local.concat([root.home]).some(function(p) { return p.indexOf("\n") >= 0 }))
+      return root.preflightFailed("Paths containing line breaks are not supported")
+    var here = function(p) { return p && !Options.isRemote(p) ? p : "/" }
+    preflight.command = ["sh", "-c", Locations.PREFLIGHT, "preflight", here(root.runJob.src), here(root.runJob.dst), root.home]
+    preflight.waiting = true
+    preflight.running = true
   }
 
   Process {
     id: preflight
-    property bool dry: false
-    property var argv: []
-    property string forJob: ""
     property bool waiting: false       // for its answer; false once the run was stopped or given up
     stdout: StdioCollector { id: preflightOut; waitForEnd: true }
     stderr: StdioCollector { id: preflightErr; waitForEnd: true }
@@ -795,7 +819,9 @@ Panel {
     onExited: function(code) {
       if (!waiting) return
       waiting = false
-      if (forJob !== JSON.stringify(root.runJob)) return root.preflightFailed("The job changed before the run started")
+      var l = root.pendingLaunch
+      if (l.forJob !== JSON.stringify(root.runJob)) return root.preflightFailed("The job changed before the run started")
+      if (root.blockers.length) return root.preflightFailed(root.blockers[0])
       var found = Locations.parsePreflight(code, preflightOut.text, preflightErr.text)
       if (found.error) return root.preflightFailed(found.error)
 
@@ -803,17 +829,16 @@ Panel {
       var j = root.runJob
       // A slash at the end of the source means its contents, and is lost there
       Options.checkSafety(Options.isRemote(j.src) ? j.src : found.src.replace(/\/$/, "") + (/\/$/.test(j.src) ? "/" : ""),
-                          Options.isRemote(j.dst) ? j.dst : found.dst, argv, found.home, errors, warnings)
-      if (!Options.isRemote(j.dst) && Options.clearsFolders(argv)) {
+                          Options.isRemote(j.dst) ? j.dst : found.dst, l.argv, found.home, errors, warnings)
+      if (!Options.isRemote(j.dst) && Options.clearsFolders(l.argv)) {
         var inner = root.mountsInside(found.dst, found.points)
         if (inner.length) errors.push("Refusing to delete: " + inner[0] + " is mounted inside the destination")
       }
       if (errors.length) return root.preflightFailed(errors[0] + " (after following symlinks)")
       // Typical for a drive that isn't mounted, and the run would clear the copy
-      if (found.source === "empty" && !dry && !Options.isRemote(j.src) && Options.deletesOnReceiver(argv))
+      if (found.source === "empty" && !l.dry && !Options.isRemote(j.src) && Options.deletesOnReceiver(l.argv))
         return root.preflightFailed("The source folder is empty, so this run would only delete files in the destination. Is its drive mounted?")
-      // runs after this process has exited, so busy no longer counts it
-      Qt.callLater(root.launchRun, dry, argv)
+      root.launchRun(l.dry, l.argv)
     }
   }
 
@@ -825,6 +850,7 @@ Panel {
   }
 
   function preflightFailed(message) {
+    root.pendingLaunch = null
     root.tab = "job"
     root.report("Sync not started", message)
   }
@@ -842,9 +868,6 @@ Panel {
     if (root.pendingLaunch) {
       root.pendingLaunch = null
       pendingLaunchTimeout.stop()
-      stopped.push("starting run")
-    }
-    if (preflight.running) {
       preflight.waiting = false
       preflight.running = false
       stopped.push("starting run")
@@ -854,24 +877,10 @@ Panel {
     return stopped
   }
 
-  // A run waiting for its user@host to be resolved
-  property var pendingLaunch: null   // { dry, argv, forJob }
-
-  // keyringChecked: the wait below is over (resolved, or given up on)
-  function launchRun(dry, argv, keyringChecked) {
-    if (root.view.busy) return false
-    // An IPC run or a rerun from the history has just loaded its job, and the
-    // new job's user@host isn't resolved yet. Starting now would leave the
-    // saved password unused, so resolve it first.
-    if (!keyringChecked && root.sshResolveKey && root.keyringKey !== root.sshResolveKey) {
-      root.pendingLaunch = { dry: dry, argv: argv, forJob: JSON.stringify(root.runJob) }
-      pendingLaunchTimeout.restart()
-      sshResolveTimer.stop()
-      root.resolveKeyringTarget()
-      return true
-    }
+  function launchRun(dry, argv) {
     argv = root.runArgv(argv)
 
+    root.all.forEach(function(p) { p.notStarted = false })
     root.flashText = ""
     itemModel.clear()
     logModel.clear()
@@ -894,21 +903,9 @@ Panel {
     root.current = { id: Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36), start: Date.now(), dry: dry,
                      job: clone(root.job), command: Options.redactSecrets(Options.commandLine(argv)) }
     root.tab = "log"
-    return runSession.start(argv, root.keyringTarget)
-  }
-
-  function launchPending() {
-    var l = root.pendingLaunch
-    if (!l) return
+    runSession.start(argv, root.keyringTarget)
     root.pendingLaunch = null
-    pendingLaunchTimeout.stop()
-    if (l.forJob !== JSON.stringify(root.runJob)) return root.preflightFailed("The job changed before the run started")
-    Qt.callLater(root.launchRun, l.dry, l.argv, true)
   }
-
-  // ssh -G normally answers at once; if it hangs (a Match exec in
-  // ~/.ssh/config, say), run without the keyring rather than not at all.
-  Timer { id: pendingLaunchTimeout; interval: 5000; onTriggered: root.launchPending() }
 
   Timer { id: confirmReset; interval: 4000; onTriggered: root.confirmDestructive = false }
 
@@ -1473,9 +1470,14 @@ Panel {
   }
 
   // ------------------------------------------------------------------ IPC
+  // The run a command last asked for. Until it starts, and when it is refused,
+  // lastStatus is that of the run before it.
+  property bool notStarted: false
+
   function runProfile(name, dry) {
     if (!root.profiles.some(function(p) { return p.name === name })) return "no such profile"
     if (root.view.busy || root.pendingRun) return "busy"
+    root.notStarted = true
     // Drive paths must be checked against fresh lsblk data first.
     root.pendingRun = { name: name, dry: dry }
     root.mountsLoaded = false
@@ -1492,7 +1494,7 @@ Panel {
     root.profileName = name
     if (root.blockers.length) return root.report("Sync not started", name + ": " + root.blockers.join("; "))
     root.confirmDestructive = true   // an explicit IPC call is the confirmation
-    root.startRun(dry)
+    root.startRun(dry, true)
   }
 
   IpcHandler {
@@ -1517,8 +1519,8 @@ Panel {
     }
     function status(): string {
       var v = root.view
-      if (root.pendingRun || v.pendingLaunch || v.checking) return "starting"
-      if (!v.running) return v.lastStatus || "idle"
+      if (root.pendingRun || v.pendingLaunch) return "starting"
+      if (!v.running) return root.notStarted ? "not started" : v.lastStatus || "idle"
       return (v.current && v.current.dry ? "dry run " : "running ")
         + (v.scan || v.progress ? v.shownPercent + "%" : "starting")
     }

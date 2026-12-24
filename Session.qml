@@ -45,6 +45,8 @@ Item {
     if (keyringTarget) cmd.push("--keyring", keyringTarget)
     proc.command = cmd.concat(["--"], argv)
     proc.running = true
+    // Announced only once bash is up, and until then this would look idle
+    active = Qt.binding(function() { return proc.running })
     return true
   }
 
