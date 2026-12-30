@@ -198,6 +198,10 @@ needs the Omarchy shell to be running, so a timer only fires while you are logge
   in the meantime and a symlinked folder inside it are reported and skipped instead
   of followed, and so is a drive that turns up inside the destination, even in the
   middle of a run: the kernel says for every folder that is opened which mount it is on.
+- The temporary folder is filled the same way. The names in it come from the
+  destination, so none of them is used as a path: each one is created in the open
+  folder it belongs to, without following links. A name that would turn into `.` or
+  `..` is not used at all. It stays on the destination, unopened, and the log names it.
 - A deleting run needs a **second click** on *Confirm run* within four seconds.
   Editing the job cancels it.
 - **Dry run** is always one click away and changes nothing.
@@ -288,14 +292,15 @@ rsync 3.5.2 and OpenSSH 10.6p2.
 
 The USB disk and the server were last used with 1.0.5. Safe file names were
 rewritten for 1.0.6. That version and 1.0.7 ran on the images and in the private
-session.
+session. The changes to them in 1.0.8 were tested in ordinary folders only, with
+rsync 3.4.1, 3.5.0 and 3.5.2.
 
 Automated tests, no shell needed:
 
 ```sh
 node test-options.js        # 34 tests: option catalog, argv, safety guards, parsing, presets
 node test-easy.js           #  9 tests: Easy mode questions, answers and summary
-python3 test-safenames.py   # 59 tests: safe file names against a real rsync
+python3 test-safenames.py   # 66 tests: safe file names against a real rsync
 ```
 
 **Not tested yet**, so reports are welcome: laptop-to-laptop over SSH, uploading to

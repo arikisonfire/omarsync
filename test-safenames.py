@@ -55,7 +55,9 @@ def case(fn):
 
 def lay(root, files):
     """Creates {path: text}. A path that ends in "/" is a folder, a text that
-    starts with "->" makes a symlink."""
+    starts with "->" makes a symlink. The files get one time: with the clock's,
+    two of them could be a second apart, and rsync would call that a change."""
+    now = time.time()
     for path, text in files.items():
         path = os.path.join(root, path)
         if path.endswith("/"):
@@ -67,6 +69,7 @@ def lay(root, files):
         else:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
+            os.utime(path, (now, now))
 
 
 def held(top):
@@ -215,6 +218,86 @@ def names_that_would_lead_out_of_the_folder(root):
     assert os.path.exists(root + "/keep.txt") and not os.path.exists(root + "/evil.txt"), "something happened above the destination"
     assert "leads out of its folder" in err, err
     same(code, 23, "exit code")
+
+
+UP = "．．/" * 5                    # from a folder on the destination, laid out, to the folder of the test
+# What is up there, and what must not get there
+AROUND = {"tmp/": "", "victim.txt": "mine", "home/notes.txt": "mine", "src/a.txt": "x"}
+WAYS_OUT = {
+    "a name that is there": {"dst/Old/%svictim.txt" % UP: "z"},
+    "a name that is not": {"dst/Old/%splanted.txt" % UP: "z", "dst/Old/%splanted/" % UP: ""},
+    "down again": {"dst/Old/%shome/notes.txt" % UP: "z"},
+    "with one dot of each kind": {"dst/Old/%svictim.txt" % UP.replace("．．", ".．"): "z"},
+    "by way of the folder itself": {"dst/Old/．/%svictim.txt" % UP: "z"},
+    "from a renamed folder": {"dst/Old：1/%svictim.txt" % UP: "z"},
+    "from a folder in the way": {"dst/a.txt/%svictim.txt" % UP: "z"},
+    "a list of what to ignore": {"dst/Old/%s.cvsignore" % UP: "*.o"},
+}
+
+
+def around(root):
+    return {path: text for path, text in held(root).items() if not path.startswith("dst/")}
+
+
+@case
+def leftovers_that_would_lead_out_of_the_folder(root):
+    """The same names on the destination. Laid out for rsync to judge, what was
+    in "．．" came to lie above the temporary folder, dry run or not, and emptied
+    the file that was there."""
+    for number, (way, files) in enumerate(WAYS_OUT.items()):
+        for flags in (["--delete", "-n"], ["--force", "-n"], ["--delete", "-n", "-C"], ["--delete"], ["--force"], ["--delete-after", "-C"]):
+            here = "%s/%d%s" % (root, number, "".join(flags))
+            lay(here, dict(AROUND, **files))
+            lay(here, {"dst/Old/plain.txt": "old", "dst/gone：1.txt": "old"})
+            before, there = around(here), held(here + "/dst")
+            code, out, err = run(here, "to", "-rt", *flags, "-i", "--", "src/", "dst/")
+            what = "%s, %s" % (way, " ".join(flags))
+            same(around(here), before, "outside of the destination (%s)" % what)
+            left = held(here + "/dst")
+            if "-n" in flags:
+                same(left, there, "a dry run changed something (%s)" % what)
+            same({path: left.get(path) for path in there if "．" in path}, {path: there[path] for path in there if "．" in path}, "what has such a name (%s)" % what)
+            if flags[0] != "--force" or "a.txt" in "".join(files):
+                assert "leads out of its folder" in err, "%s: %r" % (what, err)
+                same(code, 23, "exit code (%s)" % what)
+            if flags[0] != "--force":              # the others go as ever
+                same([line for line in deletions(out) if line in ("gone:1.txt", "Old/plain.txt")], ["Old/plain.txt", "gone:1.txt"], "deleted (%s)" % what)
+
+
+@case
+def a_leftover_that_is_called_dots(root):
+    """Right in a folder both sides have. As a file it kept every leftover from
+    being judged, now only itself."""
+    for number, name in enumerate(("．", "．．", ".．")):
+        here = "%s/%d" % (root, number)
+        lay(here, {"src/Docs/a": "x", "src/no: te/a": "x", "dst/Docs/a": "x", "dst/%s" % name: "mine", "dst/Docs/%s/in.txt" % name: "mine",
+                   "dst/no： te/%s" % name: "mine", "dst/Docs/gone：1": "old", "dst/no： te/gone": "old"})
+        code, out, err = run(here, "to", "-rt", "--delete", "-i", "--", "src/", "dst/")
+        same(deletions(out), ["Docs/gone:1", "no: te/gone"], "deleted")
+        same({path for path in names(here + "/dst") if "．" in path}, {name, "Docs/" + name, "Docs/%s/in.txt" % name, "no： te/" + name}, "kept")
+        same((code, err.count("leads out of its folder")), (23, 3), "exit code and what is said (%s)" % err)
+
+
+@case
+def nothing_is_laid_out_elsewhere(root):
+    """Even if such a name got that far: what is made for rsync to judge is made
+    in the temporary folder or not at all."""
+    let_through = """
+def leftover(self, parent, there, is_dir):
+    return sn.Entry(there, sn.os.path.join(parent, self.unrename(sn.os.path.basename(there))), is_dir)
+assert sn.Job.leftover
+sn.Job.leftover = leftover
+"""
+    for number, (way, files) in enumerate(WAYS_OUT.items()):
+        for flags in (["--delete", "-C"], ["--force", "-C"]):
+            here = "%s/%d%s" % (root, number, flags[0])
+            lay(here, dict(AROUND, **files))
+            before = held(here)
+            code, out, err = run(here, "to", "-rt", *flags, "-n", "-i", "--", "src/", "dst/", change=let_through)
+            same(held(here), before, "a dry run changed something (%s)" % way)
+            if flags[0] == "--delete" or "a.txt" in "".join(files):
+                assert "could not check" in err and "leads out of the folder" in err, err
+                same(code, 23, "exit code")
 
 
 # ---- on a drive that ignores case
@@ -435,6 +518,66 @@ def rules_in_the_folders_themselves(root):
 
 
 @case
+def lists_of_what_to_ignore_count_in_renamed_folders(root):
+    """--cvs-exclude reads a .cvsignore in every folder. As one of the files in
+    the folder it was laid out a second time, empty, and protected nothing."""
+    opts = ["-rlt", "-C", "--delete"]
+    kept = {"/x.keep": "mine", "/y: 1.keep": "mine", "/in: 1/deep.keep": "old", "/z": "old"}
+    for number, (there, files) in enumerate((
+            ("gone: 1", {}),                       # has left the source
+            ("Docs: 1", {"src/Docs: 1/a": "x"}),   # both sides have it
+            ("gone/in: 1", {}),                    # in a folder rsync deletes itself
+            ("Docs/in: 1", {"src/Docs/a": "x"}))):
+        files = dict(files, **{"src/a": "x", "rules": "*.keep"}, **{"dst/" + there + path: text for path, text in kept.items()})
+        for kind, rules in (("file", "*.keep"), ("link", "->" + "../" * (there.count("/") + 2) + "rules")):
+            for more in ([], ["-n"]):
+                as_rsync("%s/%d%s%s" % (root, number, kind, "".join(more)), opts + more, dict(files, **{"dst/" + there + "/.cvsignore": rules}))
+
+
+@case
+def a_list_of_what_to_ignore_that_comes_with_the_run(root):
+    """rsync reads these lists before it copies a folder, but with --delete-after
+    when everything is there. What the new list protects has to stay then."""
+    files = {"src/a": "x", "src/.cvsignore": "*.keep", "src/Docs: 1/.cvsignore": "*.keep", "src/Docs: 1/a": "x",
+             "dst/y: 1.keep": "mine", "dst/z: 1": "old", "dst/gone: 1/x.keep": "old", "dst/gone: 1.keep/z": "mine",
+             "dst/Docs: 1/x.keep": "mine", "dst/Docs: 1/y: 1.keep": "mine", "dst/Docs: 1/z": "old"}
+    for how in ("--delete", "--delete-before", "--delete-delay", "--delete-after"):
+        for more in ([], ["-n"], ["--remove-source-files"]):
+            as_rsync("%s/%s%s" % (root, how, "".join(more)), ["-rlt", "-C", how] + more, files)
+    # What the list from before protects isn't deleted either
+    here = root + "/both"
+    lay(here, {"src/list": "*.new", "dst/list": "*.before", "dst/gone：1/.cvsignore": "->../list",
+               "dst/gone：1/a.before": "mine", "dst/gone：1/b.new": "mine", "dst/gone：1/c": "old"})
+    code, out, err = run(here, "to", "-rlt", "-C", "--delete-after", "-i", "--", "src/", "dst/")
+    same(sorted(os.listdir(here + "/dst/gone：1")), ["a.before", "b.new"], "what stays")
+    same(code, 0, "exit code (%s)" % err.strip())
+
+
+@case
+def lists_of_what_to_ignore_that_cant_be_laid_out(root):
+    """Two folders that come down to one can't have a list each, and a very long
+    one isn't copied. Without all the rules nothing renamed is deleted."""
+    two = {"dst/a:b/.cvsignore": "*.one", "dst/a：b/.cvsignore": "*.two", "dst/a：b/x.one": "old", "dst/a：b/x.two": "mine", "dst/c：d": "old"}
+    long = {"dst/a：b/.cvsignore": "\n" * (1 << 20) + "*.keep", "dst/a：b/x.keep": "mine", "dst/c：d": "old"}
+    for number, (files, problem) in enumerate(((two, "two names come down to one"), (long, "is too long"))):
+        here = "%s/%d" % (root, number)
+        lay(here, dict(files, **{"src/a": "x"}))
+        code, out, err = run(here, "to", "-rt", "-C", "--delete", "-i", "--", "src/", "dst/")
+        same({path: text for path, text in held(here + "/dst").items() if "：" in path and not path.endswith("/")},
+             {path[4:]: text for path, text in files.items() if "：" in path}, "what is renamed on the destination")
+        assert "could not check" in err and problem in err, err
+        same(code, 23, "exit code")
+    # One that is only there when --delete-after looks
+    here = root + "/late"
+    lay(here, {"src/a": "x", "dst/c：d": "mine"})
+    grown = wrapper(here, "head -c 1048577 /dev/zero > dst/.cvsignore")
+    code, out, err = run(here, "to", "-rt", "-C", "--delete-after", "-i", "--", "src/", "dst/", rsync=grown)
+    same(held(here + "/dst").get("c：d"), "mine", "what is renamed on the destination")
+    assert "could not check" in err and "is too long" in err, err
+    same(code, 23, "exit code")
+
+
+@case
 def an_unreadable_source_folder_deletes_nothing(root):
     """What can't be read looks as if it were gone. rsync deletes nothing then."""
     if os.geteuid() == 0:
@@ -530,6 +673,8 @@ def a_folder_where_a_file_goes(root):
     as_rsync(root + "/1", ["-a", "--delete"], files)
     as_rsync(root + "/2", ["-a", "--force"], files)
     as_rsync(root + "/3", ["-a", "--delete", "--ignore-existing"], files)
+    # A rule for the folder itself doesn't keep it from making way
+    as_rsync(root + "/4", ["-a", "--delete", "--filter=P a:b"], files)
     lay(root, {"/".join(map(sn.to_safe, path.split("/"))) if path.startswith("dst") else path: text for path, text in files.items()})
     before = held(root + "/dst")
     code, out, err = run(root, "to", "-a", "-i", "--", "src/", "dst/")
@@ -748,6 +893,27 @@ def walk_down_refuses_symlinks(root):
         same(held(root + "/away"), {"keep.txt": "x"}, "the target of the symlink")
     finally:
         os.close(base)
+
+
+@case
+def add_file_stays_in_its_folder(root):
+    lay(root, {"base/list": "rules", "base/in/": "", "base/link": "->../away/keep.txt", "base/loose": "->../away/new.txt", "away/keep.txt": "x"})
+    base = os.open(root + "/base", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for data in (None, b"new"):
+            for name in ("", ".", "..", "../away/new.txt", "in/new.txt", root + "/away/new.txt"):
+                fails((errno.EINVAL,), sn.add_file, name, base, data)
+            for name in ("link", "loose"):
+                fails((errno.ELOOP, errno.EEXIST), sn.add_file, name, base, data)
+        sn.add_file("list", base)
+        fails((errno.EEXIST,), sn.add_file, "list", base, b"other rules")
+        sn.add_file("empty", base)
+        sn.add_file("full", base, b"new")
+        same(stat.S_IMODE(os.stat(root + "/base/full").st_mode), 0o600, "who may read it")
+    finally:
+        os.close(base)
+    same(held(root), {"base/": "", "base/list": "rules", "base/in/": "", "base/link": "->../away/keep.txt", "base/loose": "->../away/new.txt",
+                      "base/empty": "", "base/full": "new", "away/": "", "away/keep.txt": "x"}, "what is there")
 
 
 @case

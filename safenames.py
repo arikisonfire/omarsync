@@ -366,6 +366,16 @@ def walk_down(base_fd, rel, mount=None, make=False):
         os.close(fd)
 
 
+def add_file(name, dir_fd, data=None):
+    """Makes the file `name` in dir_fd, with `data` in it. Without, a file that is
+    there will do and stays as it is."""
+    if name in ("", ".", "..") or "/" in name:
+        raise OSError(errno.EINVAL, "the name leads out of the folder")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (0 if data is None else os.O_EXCL)
+    with open(os.open(name, flags, 0o600, dir_fd=dir_fd), "ab") as made:
+        made.write(data or b"")
+
+
 def is_folder(path):
     """True for a folder, False for anything else, a symlink to a folder too.
     None if there is nothing."""
@@ -480,7 +490,7 @@ class Entry:
 
     def __init__(self, there, real, is_dir, in_the_way=False):
         self.there = there                         # its path below DST
-        self.real = real                           # the same with the names SRC would use
+        self.real = real                           # the same with the names SRC would use, None if it can't have one
         self.is_dir = is_dir
         self.in_the_way = in_the_way               # a folder where SRC has something else of that name
         self.inside = {}                           # name on DST -> Entry
@@ -593,6 +603,7 @@ class Job:
             return self.result()
         if self.copy_renamed():
             if self.late:
+                self.judge_again()
                 self.delete()
             self.restore_times()
         return self.result()
@@ -774,7 +785,20 @@ class Job:
                 if is_dir:                         # rsync deletes it, but may not know what is in it
                     self.strangers.append(Entry(there, os.path.join(rel, name), True))
             elif self.rename(name) == name:        # else it isn't from this job, and rsync leaves it alone
-                self.extra.append(Entry(there, os.path.join(rel, self.unrename(name)), is_dir))
+                entry = self.leftover(rel, there, is_dir)
+                if not entry.stuck:
+                    self.extra.append(entry)
+
+    def leftover(self, parent, there, is_dir):
+        """The Entry for something in a folder on DST that SRC calls `parent`.
+        "．" and "．．" have no name there: they would be "." and "..", and what is
+        in them would belong to another folder. So they stay, unopened."""
+        name = self.unrename(os.path.basename(there))
+        entry = Entry(there, os.path.join(parent, name), is_dir)
+        if name in (".", ".."):
+            self.complain("“%s” on the destination would become “%s”, which leads out of its folder: kept" % (there, entry.real))
+            entry.real, entry.stuck = None, True
+        return entry
 
     def takes_over(self, rel, kind):
         """Whether rsync is sure to put this in the place of a folder DST has
@@ -844,12 +868,32 @@ class Job:
             self.strangers = [e for e in self.strangers if self.has_other_names(e)]
             self.ask([e for e in self.extra if e.is_dir] + self.strangers)
         except (OSError, Unsure, RecursionError) as err:
-            self.complain("could not check what the filters protect on the destination (%s): renamed leftovers there are kept"
-                          % reason(err))
-            self.extra, self.hold = [], True
-            return
+            return self.cannot_judge(err)
         for entry in self.strangers:
             self.shields.extend(self.spared(entry))
+
+    def cannot_judge(self, err):
+        self.complain("could not check what the filters protect on the destination (%s): renamed leftovers there are kept"
+                      % reason(err))
+        self.extra, self.hold = [], True
+
+    def judge_again(self):
+        """--delete-after reads the lists of --cvs-exclude when everything is
+        copied, so one that came with this run counts as well. This only takes
+        away from what goes: whatever the lists from before have kept stays."""
+        if self.dry or not self.extra or not self.options.on("cvs-exclude") or not self.options.on("delete-after"):
+            return
+
+        def settle(entry):
+            entry.stuck = not entry.goes and not entry.full
+            for inner in entry.inside.values():
+                settle(inner)
+        for entry in self.extra:
+            settle(entry)
+        try:
+            self.ask(self.extra)
+        except (OSError, Unsure, RecursionError) as err:
+            self.cannot_judge(err)
 
     def read_entry(self, entry):
         """Fills in what a folder on DST holds."""
@@ -874,9 +918,8 @@ class Job:
             with os.scandir(fd) as entries:
                 found = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries)
             for child, is_dir in found:
-                inner = entry.inside[child] = Entry(os.path.join(entry.there, child),
-                                                    os.path.join(entry.real, self.unrename(child)), is_dir)
-                if is_dir:
+                inner = entry.inside[child] = self.leftover(entry.real, os.path.join(entry.there, child), is_dir)
+                if is_dir and not inner.stuck:
                     self._read_folder(fd, child, inner)
         finally:
             os.close(fd)
@@ -919,6 +962,65 @@ class Job:
             text += b"".join(rule_lines(path, True)).decode("utf-8", "replace")
         return not RENAMED_CHARS.isdisjoint(text)
 
+    def lay_out(self, entries, names, src, dst):
+        """Fills the two folders for rsync_deletes(). The names come from DST, so
+        none of them is part of a path here: each is made in the open folder it
+        belongs to, by walk_down() or add_file(), which take no name that leads
+        out of it and follow no link."""
+        made = {""}
+
+        def fill(above, path, put, what):          # makes the folder if it is missing: two names may come down to one
+            folder = walk_down(above, path, make=True)
+            try:
+                put(what, folder)
+            finally:
+                os.close(folder)
+
+        def ignore_file(path, folder):             # --cvs-exclude reads one in every folder, on both sides
+            if not self.options.on("cvs-exclude"):
+                return
+            try:                                   # follows a link, as rsync does
+                fd = os.open(os.path.join(path, ".cvsignore"), os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                return
+            with open(fd, "rb") as rules_there:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    data = rules_there.read((1 << 20) + 1)
+                    if len(data) > 1 << 20:
+                        raise Unsure("“%s” is too long" % os.path.join(path, ".cvsignore"))
+                    add_file(".cvsignore", folder, data)
+
+        def parent(rel):                           # a folder both sides have
+            path = rel if names == "real" else self.to(rel)
+            if path not in made:
+                parent(os.path.dirname(rel))
+                made.add(path)
+                fill(src, path, ignore_file, self.on_src(rel))
+                fill(dst, path, ignore_file, os.path.join(self.dst, self.to(rel)))
+            return path
+
+        def put_contents(entry, folder):
+            ignore_file(os.path.join(self.dst, entry.there), folder)
+            for inner in entry.inside.values():
+                put(inner, folder)
+
+        def put(entry, folder):
+            if entry.real is None:
+                return                             # stays, whatever rsync says
+            name = os.path.basename(getattr(entry, names))
+            if entry.is_dir:
+                fill(folder, name, put_contents, entry)
+            else:
+                add_file(name, folder)
+
+        ignore_file(self.src_base, src)
+        ignore_file(self.dst, dst)
+        for entry in entries:
+            path = parent(os.path.dirname(entry.real))
+            fill(dst, path, put, entry)
+            if entry.in_the_way:
+                fill(src, path, add_file, os.path.basename(getattr(entry, names)))
+
     def rsync_deletes(self, entries, names, rules):
         """Asks rsync: which of these would --delete remove? They are laid out as
         empty files in a folder of their own, next to a source that only has the
@@ -926,53 +1028,17 @@ class Job:
         folder it would remove if only it were empty is in the answer too."""
         top = self.scratch.folder()
         src, dst = os.path.join(top, "src"), os.path.join(top, "dst")
-        os.mkdir(src)
-        os.mkdir(dst)
-        made = {""}
-
-        def ignore_file(path, folder):             # --cvs-exclude reads one in every folder, on both sides
-            if not self.options.on("cvs-exclude"):
-                return
-            try:
-                fd = os.open(os.path.join(path, ".cvsignore"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except OSError:
-                return
-            with open(fd, "rb") as rules_there:
-                if stat.S_ISREG(os.fstat(fd).st_mode):
-                    with open(os.path.join(folder, ".cvsignore"), "wb") as copy:
-                        copy.write(rules_there.read(1 << 20))
-
-        def parent(rel):                           # a folder both sides have
-            path = rel if names == "real" else self.to(rel)
-            if path not in made:
-                parent(os.path.dirname(rel))
-                os.mkdir(os.path.join(src, path))
-                os.mkdir(os.path.join(dst, path))
-                made.add(path)
-                ignore_file(self.on_src(rel), os.path.join(src, path))
-                ignore_file(os.path.join(self.dst, self.to(rel)), os.path.join(dst, path))
-
-        def lay_out(entry):
-            path = os.path.join(dst, getattr(entry, names))
-            if entry.in_the_way:
-                with open(os.path.join(src, getattr(entry, names)), "wb"):
-                    pass
-            if entry.is_dir:
-                os.makedirs(path, exist_ok=True)   # two names may come down to one
-                ignore_file(os.path.join(self.dst, entry.there), path)
-                for inner in entry.inside.values():
-                    lay_out(inner)
-            elif os.path.isdir(path):
-                raise Unsure("two names come down to one")
-            else:
-                with open(path, "wb"):
-                    pass
-
-        ignore_file(self.src_base, src)
-        ignore_file(self.dst, dst)
-        for entry in entries:
-            parent(os.path.dirname(entry.real))
-            lay_out(entry)
+        sides = []
+        try:
+            for side in (src, dst):
+                os.mkdir(side)
+                sides.append(os.open(side, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+            self.lay_out(entries, names, *sides)
+        except (FileExistsError, IsADirectoryError, NotADirectoryError):
+            raise Unsure("two names come down to one")
+        finally:
+            for side in sides:
+                os.close(side)
         # These add rules of their own: partial files are protected, and safety
         # copies unless the job only has --force
         own_rules = ["delete-excluded", "cvs-exclude", "partial", "partial-dir", "delay-updates"] \
